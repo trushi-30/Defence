@@ -1,0 +1,48 @@
+# Core runtime dependencies for the design-test-iterate platform.
+# Pinned to the versions verified working together on 2026-06-27.
+
+# --- numerics (always needed) ---
+# numpy and scipy are pinned hard. With newer numpy (2.5.0) or scipy (1.18.0)
+# the CCBlade airfoil-load loop raises "only 0-dimensional arrays can be
+# converted to Python scalars" / "setting an array element with a sequence",
+# because their interpolation return shapes changed. 2.2.6 / 1.15.3 is the
+# verified-good pair (macOS arm64, Python 3.12, 2026-06-27).
+numpy==2.2.6
+scipy==1.15.3
+
+# --- the real rotor engine: CCBlade comes bundled inside WISDEM ---
+# WISDEM pulls in scipy, openmdao, windIO and more. The jsonschema pin below
+# is REQUIRED: windIO uses jsonschema.validators._UNSET, which only exists in
+# jsonschema 4.18+. The system/older 3.x ships without it and breaks the import.
+#
+# WISDEM is pinned to 4.0.5 on purpose. The CCBlade bundled in 4.1.0 also breaks
+# the rotor engine. 4.0.5 with openmdao 3.44.0 is the verified-good pair.
+# Revisit any of these pins only with a fresh rotor smoke-test pass.
+wisdem==4.0.5
+openmdao==3.44.0
+jsonschema>=4.18
+
+# --- optional: the local Gradio UI (ui.py) and plotting ---
+# Install these only if you want the browser UI. They are not needed to run the
+# engines, the orchestrator, or the optimizer.
+#   pip install matplotlib gradio
+
+# --- optional: the REST serving slice (rest_api.py) ---
+# The HTTP twin of the MCP server. Only needed to serve the platform over
+# HTTP/JSON; the MCP server (mcp_server.py) needs none of these. httpx is used
+# by fastapi's TestClient in tests/test_rest_api.py.
+#   pip install "fastapi>=0.110" "uvicorn[standard]>=0.27" "httpx>=0.27"
+
+# --- precision / validation layer (pin-safe, all BSD-3 or MIT) ---
+# These back the honesty machinery with recognized libraries instead of
+# hand-rolled math, and every one is import-guarded so the core still runs
+# without them:
+#   crepes              conformal intervals + predictive distributions (conformal.py)
+#   salib               global Sobol sensitivity (robustness.sobol_sensitivity)
+#   uncertainty-toolbox calibration-quality metrics (calibrate.calibration_quality)
+#   mapie               conformal (available, not yet wired)
+# Verified to NOT move the numpy 2.2.6 / scipy 1.15.3 pins above.
+crepes>=0.7
+salib>=1.5
+uncertainty-toolbox>=0.1
+mapie>=1.0

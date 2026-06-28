@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Event store and run artifacts (the SQLite store lives off-tree on local disk;
+# this catches any that land in the repo, plus generated output)
+*.db
+output/
+runs/
+dti_runs/
+
+# External resources and datasets (fetched by scripts/fork_and_setup.sh; large,
+# license-bound, and not part of the product source). Keep them out of the repo.
+data/
+external/
+embed/
+drone_dti_resources/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Claude Code per-user local settings (machine-specific, not part of the project)
+.claude/settings.local.json

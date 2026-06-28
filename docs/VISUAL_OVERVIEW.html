@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Drone Design / Test / Iterate Engine, Visual Overview</title>
+<style>
+  :root{
+    --bg:#0f1419; --panel:#161c24; --ink:#e6edf3; --muted:#9aa7b4;
+    --line:#2b3641; --accent:#4ea1ff; --green:#3ecf8e; --amber:#f0b35b;
+    --violet:#b08bff; --pink:#ff7eb6; --card:#1b232d;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    line-height:1.55;padding:0 0 80px}
+  header{padding:48px 32px 24px;max-width:1040px;margin:0 auto}
+  h1{font-size:30px;margin:0 0 8px;letter-spacing:-.3px}
+  .sub{color:var(--muted);font-size:16px;max-width:760px}
+  main{max-width:1040px;margin:0 auto;padding:0 32px}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+    padding:26px 28px;margin:22px 0}
+  h2{font-size:20px;margin:0 0 6px;display:flex;align-items:center;gap:10px}
+  h2 .n{display:inline-flex;align-items:center;justify-content:center;
+    width:26px;height:26px;border-radius:7px;background:var(--accent);color:#04121f;
+    font-size:14px;font-weight:700}
+  .cap{color:var(--muted);font-size:14.5px;margin:2px 0 18px}
+  svg{width:100%;height:auto;display:block}
+  .legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:16px;font-size:13px;color:var(--muted)}
+  .legend span{display:inline-flex;align-items:center;gap:7px}
+  .dot{width:11px;height:11px;border-radius:3px;display:inline-block}
+  .note{font-size:13.5px;color:var(--muted);border-left:3px solid var(--line);
+    padding:4px 0 4px 14px;margin-top:16px}
+  text{font-family:inherit}
+</style>
+</head>
+<body>
+<header>
+  <h1>Design, Test, Iterate engine for drones</h1>
+  <div class="sub">A visual map of how the whole system fits together: the spine we keep, the engines we plug in, the trust layer that is our edge, the simulator in the loop perception harness, and the MCP plus API surface an agent drives. Civilian throughout.</div>
+</header>
+<main>
+
+<!-- 1. BIG PICTURE -->
+<section>
+  <h2><span class="n">1</span> The big picture, in one loop</h2>
+  <div class="cap">A design goes in, gets flown through many scenarios, gets scored with a trust level, and the optimizer mutates it toward better. Real flights feed back and make the models more accurate over time.</div>
+  <svg viewBox="0 0 1000 360" role="img" aria-label="Closed loop overview">
+    <defs>
+      <marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+        <path d="M0,0 L8,3 L0,6 Z" fill="#4ea1ff"/>
+      </marker>
+      <marker id="arrG" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+        <path d="M0,0 L8,3 L0,6 Z" fill="#3ecf8e"/>
+      </marker>
+    </defs>
+    <!-- boxes -->
+    <g font-size="15" text-anchor="middle">
+      <g>
+        <rect x="30" y="150" width="150" height="62" rx="10" fill="#1b232d" stroke="#4ea1ff"/>
+        <text x="105" y="176" fill="#e6edf3">Design</text>
+        <text x="105" y="195" fill="#9aa7b4" font-size="12.5">canonical spec</text>
+      </g>
+      <g>
+        <rect x="240" y="150" width="160" height="62" rx="10" fill="#1b232d" stroke="#b08bff"/>
+        <text x="320" y="176" fill="#e6edf3">Test</text>
+        <text x="320" y="195" fill="#9aa7b4" font-size="12.5">scenarios + engines</text>
+      </g>
+      <g>
+        <rect x="460" y="150" width="160" height="62" rx="10" fill="#1b232d" stroke="#f0b35b"/>
+        <text x="540" y="176" fill="#e6edf3">Score + Trust</text>
+        <text x="540" y="195" fill="#9aa7b4" font-size="12.5">objectives + interval</text>
+      </g>
+      <g>
+        <rect x="680" y="150" width="160" height="62" rx="10" fill="#1b232d" stroke="#3ecf8e"/>
+        <text x="760" y="176" fill="#e6edf3">Iterate</text>
+        <text x="760" y="195" fill="#9aa7b4" font-size="12.5">optimizer mutates</text>
+      </g>
+      <g>
+        <rect x="680" y="280" width="160" height="56" rx="10" fill="#161c24" stroke="#3ecf8e" stroke-dasharray="5 4"/>
+        <text x="760" y="304" fill="#e6edf3" font-size="14">Real flight logs</text>
+        <text x="760" y="322" fill="#9aa7b4" font-size="12">recalibrate models</text>
+      </g>
+      <g>
+        <rect x="380" y="40" width="240" height="56" rx="10" fill="#161c24" stroke="#4ea1ff"/>
+        <text x="500" y="64" fill="#e6edf3" font-size="14">Agent (Claude) via MCP + API</text>
+        <text x="500" y="82" fill="#9aa7b4" font-size="12">drives the whole loop</text>
+      </g>
+    </g>
+    <!-- arrows forward -->
+    <g stroke="#4ea1ff" stroke-width="2" fill="none">
+      <line x1="180" y1="181" x2="234" y2="181" marker-end="url(#arr)"/>
+      <line x1="400" y1="181" x2="454" y2="181" marker-end="url(#arr)"/>
+      <line x1="620" y1="181" x2="674" y2="181" marker-end="url(#arr)"/>
+    </g>
+    <!-- loop back iterate -> design -->
+    <path d="M760,150 C760,110 105,110 105,148" stroke="#3ecf8e" stroke-width="2" fill="none" marker-end="url(#arrG)"/>
+    <text x="430" y="118" fill="#3ecf8e" font-size="12.5" text-anchor="middle">better design next round</text>
+    <!-- flight logs feedback -->
+    <path d="M760,280 C760,250 540,250 540,214" stroke="#3ecf8e" stroke-width="2" fill="none" marker-end="url(#arrG)" stroke-dasharray="5 4"/>
+    <!-- agent connects down -->
+    <line x1="500" y1="96" x2="500" y2="146" stroke="#4ea1ff" stroke-width="2" fill="none" marker-end="url(#arr)"/>
+  </svg>
+  <div class="legend">
+    <span><i class="dot" style="background:#4ea1ff"></i>forward flow</span>
+    <span><i class="dot" style="background:#3ecf8e"></i>feedback that improves the system</span>
+  </div>
+</section>
+
+<!-- 2. ARCHITECTURE STACK -->
+<section>
+  <h2><span class="n">2</span> The architecture, layer by layer</h2>
+  <div class="cap">The spine in the middle never changes: one spec in, one event graph out. Engines plug into the orchestrator. The trust layer wraps the score. Everything is exposed through the MCP and API at the top.</div>
+  <svg viewBox="0 0 1000 560" role="img" aria-label="Architecture stack">
+    <defs>
+      <marker id="a2" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#9aa7b4"/></marker>
+    </defs>
+    <!-- Product surface -->
+    <rect x="60" y="20" width="880" height="58" rx="10" fill="#13212f" stroke="#4ea1ff"/>
+    <text x="500" y="46" text-anchor="middle" fill="#e6edf3" font-size="13.5">Layer I  .  MCP server + REST API   (define_design, run_evaluation, optimize, validate_high_fidelity, test_perception, explain_result, ingest_flightlog)</text>
+    <text x="500" y="66" text-anchor="middle" fill="#9aa7b4" font-size="12">the agent orchestrates, the engines execute deterministically</text>
+
+    <!-- Optimizer -->
+    <rect x="60" y="96" width="880" height="48" rx="10" fill="#14241c" stroke="#3ecf8e"/>
+    <text x="500" y="125" text-anchor="middle" fill="#e6edf3" font-size="14">Layer F  .  Optimizer + adversarial test invention   (pymoo NSGA-II Pareto front, BoTorch for expensive runs)</text>
+
+    <!-- Trust -->
+    <rect x="60" y="162" width="880" height="48" rx="10" fill="#2a2113" stroke="#f0b35b"/>
+    <text x="500" y="191" text-anchor="middle" fill="#e6edf3" font-size="14">Layer E  .  Honesty + calibration  (conformal trust intervals, trust-region re-validation, reliability constraints)  =  the moat</text>
+
+    <!-- Score + surrogate -->
+    <rect x="60" y="228" width="430" height="48" rx="10" fill="#1b232d" stroke="#b08bff"/>
+    <text x="275" y="257" text-anchor="middle" fill="#e6edf3" font-size="14">Layer D  .  Surrogates + multi-fidelity (SMT)</text>
+    <rect x="510" y="228" width="430" height="48" rx="10" fill="#1b232d" stroke="#b08bff"/>
+    <text x="725" y="257" text-anchor="middle" fill="#e6edf3" font-size="14">Score  .  multi-objective + fidelity floor</text>
+
+    <!-- SPINE -->
+    <rect x="60" y="294" width="880" height="92" rx="10" fill="#101820" stroke="#4ea1ff" stroke-width="2"/>
+    <text x="500" y="318" text-anchor="middle" fill="#4ea1ff" font-size="13" font-weight="700">THE SPINE  (already built, reused everywhere)</text>
+    <g font-size="12.5" text-anchor="middle" fill="#cdd7e1">
+      <rect x="78" y="332" width="180" height="40" rx="8" fill="#1b232d" stroke="#2b3641"/><text x="168" y="356">canonical spec</text>
+      <rect x="272" y="332" width="180" height="40" rx="8" fill="#1b232d" stroke="#2b3641"/><text x="362" y="356">orchestrator fan-out</text>
+      <rect x="466" y="332" width="180" height="40" rx="8" fill="#1b232d" stroke="#2b3641"/><text x="556" y="356">event graph (fidelity)</text>
+      <rect x="660" y="332" width="262" height="40" rx="8" fill="#1b232d" stroke="#2b3641"/><text x="791" y="356">scenario generator</text>
+    </g>
+
+    <!-- Engines row -->
+    <text x="500" y="416" text-anchor="middle" fill="#9aa7b4" font-size="12.5">engines plug into the orchestrator (Layers A, B, C, G, H)</text>
+    <g font-size="12" text-anchor="middle">
+      <rect x="60" y="430" width="150" height="92" rx="9" fill="#14241c" stroke="#3ecf8e"/>
+      <text x="135" y="452" fill="#3ecf8e" font-size="12.5">Breadth (B)</text>
+      <text x="135" y="472" fill="#cdd7e1">CCBlade rotor</text>
+      <text x="135" y="490" fill="#cdd7e1">AVL / XFOIL aero</text>
+      <text x="135" y="508" fill="#cdd7e1">PyBaMM battery</text>
+
+      <rect x="225" y="430" width="160" height="92" rx="9" fill="#2a2113" stroke="#f0b35b"/>
+      <text x="305" y="452" fill="#f0b35b" font-size="12.5">Validation (C)</text>
+      <text x="305" y="472" fill="#cdd7e1">SU2 CFD</text>
+      <text x="305" y="490" fill="#cdd7e1">MuJoCo landing</text>
+      <text x="305" y="508" fill="#cdd7e1">Code_Aster FEA</text>
+
+      <rect x="400" y="430" width="200" height="92" rx="9" fill="#231a2e" stroke="#b08bff"/>
+      <text x="500" y="452" fill="#b08bff" font-size="12.5">Sim in the loop (H)</text>
+      <text x="500" y="472" fill="#cdd7e1">PX4 SITL + Gazebo</text>
+      <text x="500" y="490" fill="#cdd7e1">YOLO object detection</text>
+      <text x="500" y="508" fill="#cdd7e1">perception scoring</text>
+
+      <rect x="615" y="430" width="150" height="92" rx="9" fill="#13212f" stroke="#4ea1ff"/>
+      <text x="690" y="452" fill="#4ea1ff" font-size="12.5">Backbone (A)</text>
+      <text x="690" y="472" fill="#cdd7e1">OpenMDAO</text>
+      <text x="690" y="490" fill="#cdd7e1">coupled solve</text>
+      <text x="690" y="508" fill="#cdd7e1">gradients</text>
+
+      <rect x="780" y="430" width="160" height="92" rx="9" fill="#14241c" stroke="#3ecf8e" stroke-dasharray="5 4"/>
+      <text x="860" y="452" fill="#3ecf8e" font-size="12.5">Sim to real (G)</text>
+      <text x="860" y="472" fill="#cdd7e1">pyulog ingest</text>
+      <text x="860" y="490" fill="#cdd7e1">system ID</text>
+      <text x="860" y="508" fill="#cdd7e1">recalibrate</text>
+    </g>
+
+    <!-- connecting arrows spine<->engines -->
+    <g stroke="#9aa7b4" stroke-width="1.5" fill="none">
+      <line x1="362" y1="386" x2="362" y2="426" marker-end="url(#a2)"/>
+      <line x1="362" y1="426" x2="362" y2="386" marker-end="url(#a2)"/>
+    </g>
+  </svg>
+</section>
+
+<!-- 3. SIM IN THE LOOP PERCEPTION HARNESS (AirQit) -->
+<section>
+  <h2><span class="n">3</span> The simulator in the loop perception harness</h2>
+  <div class="cap">This is the AirQit challenge, generalized. An AI model plugs in as a client. The simulator sends it camera frames and state, the model returns detections or actions, and the harness scores it against the ground truth the simulator already knows. Same scenario sweep, same event graph, same trust layer.</div>
+  <svg viewBox="0 0 1000 330" role="img" aria-label="Simulator in the loop perception harness">
+    <defs>
+      <marker id="ap" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#b08bff"/></marker>
+      <marker id="apk" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#ff7eb6"/></marker>
+    </defs>
+    <!-- AI model -->
+    <rect x="40" y="120" width="180" height="90" rx="12" fill="#13212f" stroke="#4ea1ff"/>
+    <text x="130" y="150" text-anchor="middle" fill="#e6edf3" font-size="15">AI model</text>
+    <text x="130" y="170" text-anchor="middle" fill="#9aa7b4" font-size="12">any open-source</text>
+    <text x="130" y="187" text-anchor="middle" fill="#9aa7b4" font-size="12">detector / policy</text>
+
+    <!-- Testing API -->
+    <rect x="300" y="110" width="180" height="110" rx="12" fill="#231a2e" stroke="#b08bff"/>
+    <text x="390" y="140" text-anchor="middle" fill="#e6edf3" font-size="15">Testing API</text>
+    <text x="390" y="160" text-anchor="middle" fill="#9aa7b4" font-size="12">register model</text>
+    <text x="390" y="177" text-anchor="middle" fill="#9aa7b4" font-size="12">run test, stream</text>
+    <text x="390" y="194" text-anchor="middle" fill="#9aa7b4" font-size="12">return scores</text>
+
+    <!-- Simulator -->
+    <rect x="560" y="60" width="200" height="120" rx="12" fill="#1b232d" stroke="#3ecf8e"/>
+    <text x="660" y="90" text-anchor="middle" fill="#e6edf3" font-size="15">Simulator</text>
+    <text x="660" y="110" text-anchor="middle" fill="#9aa7b4" font-size="12">PX4 SITL + Gazebo</text>
+    <text x="660" y="128" text-anchor="middle" fill="#9aa7b4" font-size="12">rich world: mannequins,</text>
+    <text x="660" y="145" text-anchor="middle" fill="#9aa7b4" font-size="12">cars, markers, pads</text>
+    <text x="660" y="166" text-anchor="middle" fill="#3ecf8e" font-size="12">knows ground truth</text>
+
+    <!-- Scenarios -->
+    <rect x="560" y="210" width="200" height="70" rx="12" fill="#2a2113" stroke="#f0b35b"/>
+    <text x="660" y="238" text-anchor="middle" fill="#e6edf3" font-size="14">Scenario sweep</text>
+    <text x="660" y="258" text-anchor="middle" fill="#9aa7b4" font-size="12">weather, lighting, layout</text>
+
+    <!-- Score -->
+    <rect x="820" y="110" width="150" height="110" rx="12" fill="#161c24" stroke="#ff7eb6"/>
+    <text x="895" y="138" text-anchor="middle" fill="#e6edf3" font-size="14">Perception</text>
+    <text x="895" y="156" text-anchor="middle" fill="#e6edf3" font-size="14">score</text>
+    <text x="895" y="178" text-anchor="middle" fill="#9aa7b4" font-size="11.5">detection rate</text>
+    <text x="895" y="194" text-anchor="middle" fill="#9aa7b4" font-size="11.5">class accuracy</text>
+    <text x="895" y="210" text-anchor="middle" fill="#9aa7b4" font-size="11.5">localization error</text>
+
+    <!-- arrows -->
+    <g stroke="#b08bff" stroke-width="2" fill="none">
+      <line x1="220" y1="155" x2="296" y2="155" marker-end="url(#ap)"/>
+      <line x1="296" y1="178" x2="222" y2="178" marker-end="url(#ap)"/>
+    </g>
+    <text x="258" y="146" text-anchor="middle" fill="#b08bff" font-size="11">frames + state</text>
+    <text x="258" y="200" text-anchor="middle" fill="#b08bff" font-size="11">detections</text>
+
+    <g stroke="#3ecf8e" stroke-width="2" fill="none">
+      <line x1="480" y1="140" x2="556" y2="120" marker-end="url(#ap)"/>
+      <line x1="556" y1="150" x2="480" y2="165" marker-end="url(#ap)"/>
+    </g>
+    <line x1="660" y1="210" x2="660" y2="182" stroke="#f0b35b" stroke-width="2" marker-end="url(#ap)"/>
+    <line x1="760" y1="150" x2="816" y2="150" stroke="#ff7eb6" stroke-width="2" fill="none" marker-end="url(#apk)"/>
+  </svg>
+  <div class="note">First runnable prototype: PX4 SITL plus Gazebo headless, grab one camera frame, run an off-the-shelf YOLO model, detect a car or a landing pad, and score it against where the simulator says the object actually is. That single round trip is the end-to-end skeleton.</div>
+</section>
+
+<!-- 4. TRUST LAYER -->
+<section>
+  <h2><span class="n">4</span> Why the trust layer is the edge</h2>
+  <div class="cap">Everyone else returns a bare number. We return a number with a calibrated interval, and the loop refuses to trust the cheap model outside the region where it has been checked against a real engine. This is what stops the optimizer from quietly lying to itself.</div>
+  <svg viewBox="0 0 1000 250" role="img" aria-label="Trust layer">
+    <defs>
+      <marker id="at" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#f0b35b"/></marker>
+    </defs>
+    <rect x="40" y="95" width="180" height="64" rx="10" fill="#1b232d" stroke="#b08bff"/>
+    <text x="130" y="122" text-anchor="middle" fill="#e6edf3" font-size="14">surrogate guess</text>
+    <text x="130" y="141" text-anchor="middle" fill="#9aa7b4" font-size="12">fast, cheap</text>
+
+    <rect x="290" y="95" width="200" height="64" rx="10" fill="#2a2113" stroke="#f0b35b"/>
+    <text x="390" y="122" text-anchor="middle" fill="#e6edf3" font-size="14">conformal interval</text>
+    <text x="390" y="141" text-anchor="middle" fill="#9aa7b4" font-size="12">90% coverage, near-zero cost</text>
+
+    <!-- decision diamond -->
+    <polygon points="640,127 720,90 800,127 720,164" fill="#161c24" stroke="#f0b35b"/>
+    <text x="720" y="123" text-anchor="middle" fill="#e6edf3" font-size="12.5">interval</text>
+    <text x="720" y="140" text-anchor="middle" fill="#e6edf3" font-size="12.5">too wide?</text>
+
+    <rect x="860" y="40" width="120" height="56" rx="10" fill="#2a2113" stroke="#f0b35b"/>
+    <text x="920" y="64" text-anchor="middle" fill="#e6edf3" font-size="13">yes:</text>
+    <text x="920" y="82" text-anchor="middle" fill="#9aa7b4" font-size="12">run real engine</text>
+
+    <rect x="860" y="158" width="120" height="56" rx="10" fill="#14241c" stroke="#3ecf8e"/>
+    <text x="920" y="182" text-anchor="middle" fill="#e6edf3" font-size="13">no:</text>
+    <text x="920" y="200" text-anchor="middle" fill="#9aa7b4" font-size="12">trust it, move on</text>
+
+    <g stroke="#f0b35b" stroke-width="2" fill="none">
+      <line x1="220" y1="127" x2="286" y2="127" marker-end="url(#at)"/>
+      <line x1="490" y1="127" x2="636" y2="127" marker-end="url(#at)"/>
+      <line x1="800" y1="110" x2="856" y2="80" marker-end="url(#at)"/>
+      <line x1="800" y1="144" x2="856" y2="180" marker-end="url(#at)"/>
+    </g>
+    <!-- feedback from real engine -->
+    <path d="M920,40 C920,18 390,18 390,92" stroke="#3ecf8e" stroke-width="2" fill="none" stroke-dasharray="5 4" marker-end="url(#at)"/>
+    <text x="650" y="30" text-anchor="middle" fill="#3ecf8e" font-size="11.5">real result re-centers the trusted region</text>
+  </svg>
+</section>
+
+<!-- 5. BUILD ORDER -->
+<section>
+  <h2><span class="n">5</span> The build order, what ships when</h2>
+  <div class="cap">Every step produces something runnable. Nothing waits for the end. The thin MCP wrapper and the trust layer go in early on purpose, so it feels real inside Claude fast and the differentiator is present from the start.</div>
+  <svg viewBox="0 0 1000 250" role="img" aria-label="Build order timeline">
+    <line x1="60" y1="60" x2="940" y2="60" stroke="#2b3641" stroke-width="3"/>
+    <g font-size="11.5" text-anchor="middle">
+      <!-- nodes -->
+      <circle cx="95" cy="60" r="8" fill="#4ea1ff"/><text x="95" y="35" fill="#e6edf3">Spine</text><text x="95" y="90" fill="#9aa7b4">harden, days</text>
+      <circle cx="235" cy="60" r="8" fill="#3ecf8e"/><text x="235" y="35" fill="#e6edf3">Phase 1</text><text x="235" y="90" fill="#9aa7b4">CCBlade + PyBaMM</text><text x="235" y="105" fill="#9aa7b4">+ AVL on OpenMDAO</text>
+      <circle cx="375" cy="60" r="8" fill="#4ea1ff"/><text x="375" y="35" fill="#e6edf3">Thin MCP</text><text x="375" y="90" fill="#9aa7b4">run it in Claude</text>
+      <circle cx="515" cy="60" r="8" fill="#f0b35b"/><text x="515" y="35" fill="#e6edf3">Trust</text><text x="515" y="90" fill="#9aa7b4">conformal intervals</text>
+      <circle cx="655" cy="60" r="8" fill="#b08bff"/><text x="655" y="35" fill="#e6edf3">Sim loop</text><text x="655" y="90" fill="#9aa7b4">PX4 + YOLO</text>
+      <circle cx="795" cy="60" r="8" fill="#f0b35b"/><text x="795" y="35" fill="#e6edf3">Scale</text><text x="795" y="90" fill="#9aa7b4">surrogates + CFD</text>
+      <circle cx="930" cy="60" r="8" fill="#3ecf8e"/><text x="930" y="35" fill="#e6edf3">Full</text><text x="930" y="90" fill="#9aa7b4">Pareto, sim-to-real,</text><text x="930" y="105" fill="#9aa7b4">full API</text>
+    </g>
+    <text x="500" y="175" text-anchor="middle" fill="#9aa7b4" font-size="13.5">recommended start: harden the spine, then wire CCBlade through OpenMDAO into the existing spec and event graph</text>
+  </svg>
+</section>
+
+<div class="note" style="max-width:1040px;margin:8px auto 0;padding-left:32px">
+Scope note: this is a civilian design, test, iterate platform and a perception testing harness. Object detection here is generic computer vision against simulated objects (mannequins, cars, markers, landing zones), used to test and score the model.
+</div>
+
+</main>
+</body>
+</html>

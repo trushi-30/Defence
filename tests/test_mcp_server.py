@@ -1,0 +1,344 @@
+"""
+test_mcp_server.py - the Layer S serving slice does not break the spine.
+
+These tests call the core_* functions directly, not over the MCP transport, so
+they run without the mcp package installed. They prove the server wraps the
+existing orchestrator, scorer, optimizer, and fidelity registry honestly: the
+right shapes come back, the fidelity floor rides along, and bad input is
+rejected rather than silently swallowed.
+
+Run:  pytest        (from the repo root; pythonpath=src is set in pyproject)
+"""
+
+import dataclasses
+import importlib.util
+
+import pytest
+
+import mcp_server as srv
+
+
+def _has_ccblade() -> bool:
+    return importlib.util.find_spec("wisdem") is not None
+
+
+# --- spec building -----------------------------------------------------------
+def test_preset_alias_resolves():
+    spec = srv._build_spec("poor")
+    assert spec.name == "ag-9kg-heavy"
+
+
+def test_overrides_apply():
+    spec = srv._build_spec("parcel", {"payload_mass_kg": 1.5})
+    assert spec.name == "parcel-3kg-fast"
+    assert spec.payload_mass_kg == 1.5
+
+
+def test_unknown_preset_rejected():
+    with pytest.raises(ValueError):
+        srv._build_spec("rocket-launcher")
+
+
+def test_unknown_override_field_rejected():
+    with pytest.raises(ValueError):
+        srv._build_spec("parcel", {"warhead_kg": 5.0})
+
+
+def test_non_numeric_override_rejected_cleanly():
+    """A numeric field given a non-numeric value is rejected at intake with a
+    clear message, not passed through to crash a later engine."""
+    with pytest.raises(ValueError):
+        srv._build_spec("parcel", {"payload_mass_kg": "not a number"})
+    # and a numeric string is coerced, not rejected
+    spec = srv._build_spec("parcel", {"payload_mass_kg": "1.5", "n_rotors": "6"})
+    assert spec.payload_mass_kg == 1.5 and spec.n_rotors == 6
+
+
+# --- intake: propose_spec (Step 4) -------------------------------------------
+def test_propose_spec_yields_valid_spec_with_assumptions():
+    """A plain-English brief becomes a valid spec, the fields it states are not
+    listed as assumptions, and every guessed field is."""
+    import units
+    from platform_spec import VehicleSpec
+
+    r = srv.core_propose_spec(
+        "I need a quad that carries a two kilo medical parcel ten "
+        "kilometers and lands on a rooftop pad")
+
+    # the spec is valid typed input
+    assert units.is_sane(r["spec"])
+    assert r["spec"]["payload_mass_kg"] == 2.0   # stated, parsed
+    assert r["spec"]["n_rotors"] == 4            # stated via "quad"
+
+    stated = set(r["stated_fields"])
+    assumed = {a["field"] for a in r["assumptions"]}
+
+    # stated fields are not double-counted as assumptions
+    assert "payload_mass_kg" in stated and "payload_mass_kg" not in assumed
+    assert "n_rotors" in stated and "n_rotors" not in assumed
+    # an unstated load-bearing field is listed as an assumption (nothing silent)
+    assert "battery_wh" in assumed
+    # every spec field is accounted for as either stated or assumed (no gaps)
+    all_fields = {f.name for f in dataclasses.fields(VehicleSpec)}
+    accounted = stated | assumed | {"name", "notes", "seed"}
+    assert all_fields <= accounted
+
+    # intake carries no fidelity and a confidence in [0, 1]
+    assert 0.0 <= r["confidence"] <= 1.0
+
+
+def test_propose_spec_stays_civilian():
+    """Intake must not accept a weaponization field; the field check rejects it."""
+    with pytest.raises(ValueError):
+        srv.core_propose_spec("a strike drone", overrides={"warhead_kg": 5.0})
+
+
+# --- design_report (Step 7, formatting over existing data) -------------------
+def test_design_report_has_verdicts_and_gaps():
+    rep = srv.core_design_report("parcel", n_scenarios=8)
+    assert "rotor" in rep["engines"] and "structural" in rep["engines"]
+    assert rep["fidelity_floor"] == 0.5
+    # every slot is integrated now, so nothing is uncovered; the report still
+    # refuses to read as a clearance (the gate and fidelity floor carry that).
+    assert rep["uncovered_dimensions"] == []
+    assert "not" in rep["honesty"]      # it refuses to read as a clearance
+    # Layer E: a calibrated accuracy interval rides along with its coverage
+    iv = rep["calibrated_intervals"]["landing_accuracy_m"]
+    assert iv["coverage"] == 0.9 and iv["within"] > 0.0
+
+
+# --- package refusal gate (Step 7, the headline feature) --------------------
+def test_package_refuses_production_below_the_threshold():
+    pkg = srv.core_package("parcel")          # default threshold 0.8
+    # the platform never stamps production on its own
+    assert pkg["stamp"] == "prototype, for review"
+    assert pkg["is_production_eligible"] is False
+    # reduced-order flight-critical engines (below 0.8) are named, not hidden
+    assert "contact" in pkg["uncovered_critical_modes"]
+    assert "structural" in pkg["uncovered_critical_modes"]
+    # the founder is handed the precise physical tests, each split into
+    # engineering (build/upgrade) cost plus test cost
+    assert any("drop and landing" in t["action"] for t in pkg["required_physical_tests"])
+    assert all(t["est_cost_usd"] == t["integration_cost_usd"] + t["test_cost_usd"]
+               for t in pkg["required_physical_tests"])
+    assert pkg["est_total_cost_usd"] == (pkg["est_integration_cost_usd"]
+                                         + pkg["est_test_cost_usd"])
+    assert pkg["est_integration_cost_usd"] > 0 and pkg["est_test_cost_usd"] > 0
+    assert len(pkg["bill_of_materials"]) >= 5
+
+
+def test_package_is_eligible_but_never_auto_production_when_covered():
+    """With every flight-critical engine validated to the threshold, the package
+    becomes eligible, but it still does NOT stamp production on its own. We patch
+    the registry to simulate the fully-validated state."""
+    import dataclasses
+    import fidelity
+
+    reg = fidelity.REGISTRY
+    saved = {k: reg[k] for k in ("rotor", "flight", "structural", "contact")}
+    try:
+        # every flight-critical engine raised to the 0.8 bar and validated
+        for eng in ("rotor", "flight", "structural", "contact"):
+            reg[eng] = dataclasses.replace(
+                reg[eng], fidelity=0.8, status=fidelity.INTEGRATED,
+                calibrated_on="2026-06-27", calibration_dataset="hw.csv",
+                calibration_note="validated")
+
+        pkg = srv.core_package("parcel")
+        assert pkg["is_production_eligible"] is True
+        assert pkg["uncovered_critical_modes"] == []
+        assert pkg["stamp"] == "prototype, for review"   # still no auto-production
+    finally:
+        for k, v in saved.items():
+            reg[k] = v
+
+
+# --- intake enrichment: grams, endurance, mission (Step 4 follow-on) ---------
+def test_propose_spec_parses_grams_and_endurance():
+    r = srv.core_propose_spec(
+        "inspection quad, 6 km round trip, 45 minute endurance, "
+        "carries a 600 g camera gimbal")
+    assert r["spec"]["payload_mass_kg"] == 0.6          # 600 g -> 0.6 kg
+    assert r["spec"]["n_rotors"] == 4
+    assert r["target_hints"]["endurance_target_min"] == 45.0
+    assert r["target_hints"]["mission_kind"] == "inspection"
+
+
+# --- spec gate: stop once, only if it has to --------------------------------
+def test_spec_gate_proceeds_on_clear_brief():
+    g = srv.core_spec_gate("a quad carrying a 2 kg parcel")
+    assert g["proceed"] is True and g["needs_clarification"] is False
+    assert g["questions"] == []
+
+
+def test_spec_gate_asks_once_on_vague_brief():
+    g = srv.core_spec_gate("I want a delivery drone")
+    assert g["needs_clarification"] is True
+    fields = {q["field"] for q in g["questions"]}
+    assert "payload_mass_kg" in fields and "n_rotors" in fields
+
+
+# --- the autonomous run: one line in, a checked result out ------------------
+def test_run_design_runs_end_to_end_on_clear_brief():
+    r = srv.core_run_design("a quad carrying a 2 kg parcel 8 km",
+                            n_scenarios=8, population=6, generations=3)
+    assert r["stage"] == "complete"
+    assert "verification" in r and "report" in r and "package" in r
+    # the autonomous output is always a prototype package, never production
+    assert r["package"]["stamp"] == "prototype, for review"
+    assert r["signoff"] is None
+
+
+def test_mission_changes_what_the_objective_rewards():
+    """The correctness fix, tested deterministically: the mission reaches the
+    objective. A wider-coverage design (higher survey altitude) is rewarded by a
+    mapping objective but is irrelevant to a delivery objective."""
+    import copy
+    from platform_spec import ACCURATE_VEHICLE
+    from score import score_design, Targets
+    from scenarios import generate_scenarios
+
+    scs = generate_scenarios(n=8, seed=7)
+    hi = copy.deepcopy(ACCURATE_VEHICLE.to_dict())
+    hi["survey_altitude_m"] = 180.0     # wide swath -> high coverage
+    lo = copy.deepcopy(ACCURATE_VEHICLE.to_dict())
+    lo["survey_altitude_m"] = 50.0      # narrow swath -> low coverage
+
+    map_t = Targets.for_mission("mapping")
+    del_t = Targets.for_mission("delivery")
+    map_gain = (score_design(hi, scs, map_t)["fitness"]
+                - score_design(lo, scs, map_t)["fitness"])
+    del_gain = (score_design(hi, scs, del_t)["fitness"]
+                - score_design(lo, scs, del_t)["fitness"])
+
+    # mapping rewards the higher-coverage design; delivery is indifferent to it
+    assert map_gain > 0.05
+    assert map_gain > del_gain
+    assert abs(del_gain) < 1e-6
+
+
+def test_mission_drives_different_winners_and_headlines():
+    """End to end: a mapping run and a delivery run lead with different headline
+    metrics (coverage vs landing accuracy)."""
+    mapping = srv.core_run_design(
+        "a quad mapping a 12 km corridor with a 600 g camera",
+        n_scenarios=8, population=10, generations=5)
+    delivery = srv.core_run_design(
+        "a quad delivering a 2 kg parcel 8 km to a pad",
+        n_scenarios=8, population=10, generations=5)
+
+    assert mapping["report"]["mission"] == "mapping"
+    assert delivery["report"]["mission"] == "delivery"
+    assert "coverage rate" in mapping["report"]["mission_metrics"]
+    assert "coverage rate" not in delivery["report"]["mission_metrics"]
+    assert "landing accuracy" in delivery["report"]["mission_metrics"]
+
+
+def test_run_design_stops_at_spec_gate_then_resolves():
+    blocked = srv.core_run_design("I want a delivery drone")
+    assert blocked["stage"] == "spec_gate" and blocked["awaiting_answers"] is True
+
+    resolved = srv.core_run_design(
+        "I want a delivery drone",
+        answers={"payload_mass_kg": 1.5, "n_rotors": 4},
+        n_scenarios=8, population=6, generations=3)
+    assert resolved["stage"] == "complete"
+
+
+def test_brief_payload_reaches_the_design_and_cannot_fake_hover():
+    """Regression: the brief's payload must actually drive the optimized design,
+    and a payload heavier than the airframe can lift must NOT report can_hover.
+    Before the fix, the brief was parsed for the report while the optimizer ran
+    the bare preset, so a 50 kg request was designed and reported as a 3 kg drone
+    that 'could hover'. That is the exact silent lie this platform must refuse."""
+    heavy = srv.core_run_design("a drone that carries 50 kg payload", answers={},
+                                n_scenarios=8, population=6, generations=2)
+    spec = heavy["report"]["spec"]
+    assert spec["payload_mass_kg"] == 50.0            # the brief reached the design
+    assert spec["mass_kg"] >= spec["payload_mass_kg"]  # all-up mass stays consistent
+    assert heavy["report"]["can_hover"] is False       # 50 kg on a parcel rotor cannot hover
+    assert heavy["report"]["fitness"] == 0.0           # and a non-flyer scores zero
+
+    light = srv.core_run_design("a drone that carries 2 kg payload", answers={},
+                                n_scenarios=8, population=6, generations=2)
+    assert light["report"]["can_hover"] is True        # a sane payload still flies
+
+
+def test_intake_raises_all_up_mass_to_match_a_heavy_payload():
+    """Intake keeps the spec physically consistent: a stated payload heavier than
+    the default all-up mass lifts the all-up mass (payload is at most ~half of it)
+    and says so, instead of letting payload silently exceed mass."""
+    intake = srv.core_propose_spec("carries a 40 kg payload")
+    assert intake["spec"]["payload_mass_kg"] == 40.0
+    assert intake["spec"]["mass_kg"] >= 40.0
+    assert any("all-up mass raised" in n for n in intake["notes"])
+
+
+# --- the production edge: a named human, and the gate does not bend ----------
+def test_authorize_refuses_when_not_eligible():
+    out = srv.core_authorize_production("run-x", "A. Engineer", preset="parcel")
+    assert out["authorized"] is False
+    assert "contact" in out["reason"]
+
+
+def test_authorize_succeeds_only_when_eligible():
+    import dataclasses
+    import fidelity
+
+    reg = fidelity.REGISTRY
+    saved = {k: reg[k] for k in ("rotor", "flight", "structural", "contact")}
+    try:
+        for eng in ("rotor", "flight", "structural", "contact"):
+            reg[eng] = dataclasses.replace(
+                reg[eng], fidelity=0.8, status=fidelity.INTEGRATED,
+                calibrated_on="2026-06-27", calibration_dataset="d",
+                calibration_note="v")
+        out = srv.core_authorize_production("run-y", "A. Engineer", preset="parcel")
+        assert out["authorized"] is True
+        assert "production" in out["stamp"] and "A. Engineer" in out["stamp"]
+    finally:
+        for k, v in saved.items():
+            reg[k] = v
+
+
+# --- presets + fidelity report -----------------------------------------------
+def test_list_presets_has_both():
+    out = srv.core_list_presets()
+    names = {p["name"] for p in out["presets"]}
+    assert names == {"parcel-3kg-fast", "ag-9kg-heavy"}
+
+
+def test_fidelity_report_floor_is_honest():
+    out = srv.core_fidelity_report()
+    # every slot is integrated now, so the all-slots floor equals the
+    # integrated-only floor: the weakest engine is perception's SimGate at 0.3.
+    assert out["floor_all_slots"] == 0.3
+    assert out["floor_integrated_only"] == 0.3
+    assert out["engines"]["rotor"]["fidelity"] == 0.8
+    assert out["engines"]["multibody"]["fidelity"] == 0.5
+
+
+# --- evaluate (orchestrator wrapper) -----------------------------------------
+def test_evaluate_returns_per_engine_report(tmp_path):
+    out = srv.core_evaluate_design("parcel", run_id="srv-test")
+    eng = out["engines"]
+    assert "landing_error_m" in eng["airdrop"]["metrics"]
+    assert eng["flight"]["events"]["mission_feasible"] in (0.0, 1.0)
+    assert out["spec"]["name"] == "parcel-3kg-fast"
+
+
+# --- score (fast path) -------------------------------------------------------
+def test_score_carries_fidelity_floor():
+    out = srv.core_score_design("parcel", n_scenarios=8)
+    assert "fitness" in out
+    assert out["fidelity_floor"] == 0.5
+    assert "validate survivors" in out["honesty"]
+
+
+# --- optimize (the loop) -----------------------------------------------------
+def test_optimize_does_not_regress():
+    out = srv.core_optimize_design("poor", n_scenarios=8, population=8,
+                                   generations=2, elite=2)
+    history = out["fitness_history"]
+    assert history[-1] >= history[0]
+    assert out["fidelity_floor"] == 0.5

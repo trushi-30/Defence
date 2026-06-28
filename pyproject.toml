@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drone-dti"
+version = "0.1.0"
+description = "A multi-fidelity design, test, iterate platform for civilian drones"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    # Hard pins: newer numpy/scipy/wisdem break the CCBlade rotor engine.
+    # See requirements.txt for the full explanation of each pin.
+    "numpy==2.2.6",
+    "scipy==1.15.3",
+    "wisdem==4.0.5",
+    "openmdao==3.44.0",
+    "jsonschema>=4.18",
+]
+
+[project.optional-dependencies]
+ui = ["matplotlib", "gradio"]
+dev = ["pytest>=7.0"]
+# The Layer S serving slice (src/mcp_server.py). Only needed to expose the
+# platform as an MCP server that Claude can call; the engines, orchestrator,
+# and optimizer all run without it.
+serve = ["mcp>=1.2.0"]
+
+# The engine modules currently live as flat modules under src/ and import each
+# other by bare name (from events import Event, etc.). Listing src on the path
+# keeps every existing import working unchanged. Turning these into a namespaced
+# package (dti.events, dti.store, ...) is a clean future refactor, noted in
+# CLAUDE.md, but deliberately not done yet to keep the handoff low risk.
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
