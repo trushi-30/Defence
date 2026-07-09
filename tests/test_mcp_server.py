@@ -603,6 +603,174 @@ def test_sync_status_notes_missing_research_channel(monkeypatch):
     assert "fall back to the main channel" in out["note"]
 
 
+# --- Supabase as the shared brain -------------------------------------------
+# Every teammate points their own MCP server at the same Supabase project by
+# setting SUPABASE_URL and SUPABASE_KEY. post_note/get_notes then talk to the
+# project's auto-generated PostgREST endpoint. These tests use a fake httpx
+# that stands in for that endpoint so nothing hits the network; the real
+# round-trip is verified against a live Supabase project at setup time (see
+# CLAUDE.md's Supabase setup section).
+class _FakeSupabase:
+    """Stand-in for httpx pointed at a Supabase project's /rest/v1/notes.
+    Understands POST inserts, GET selects, and the small subset of PostgREST
+    filter syntax notes.py actually uses (tag=eq.X, ts=gt.T, order=ts.asc,
+    limit=N)."""
+
+    def __init__(self, healthy: bool = True):
+        self.rows: list = []
+        self._next_id = 1
+        self.requests: list = []
+        self.healthy = healthy
+
+    def _row_matches(self, params: dict, row: dict) -> bool:
+        tag_filter = (params or {}).get("tag")
+        if tag_filter and tag_filter.startswith("eq."):
+            if row["tag"] != tag_filter[len("eq."):]:
+                return False
+        ts_filter = (params or {}).get("ts")
+        if ts_filter and ts_filter.startswith("gt."):
+            if not row["ts"] > float(ts_filter[len("gt."):]):
+                return False
+        return True
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.requests.append(("POST", url, json))
+        if not self.healthy:
+            return _FakeResponse({"message": "boom"}, status_code=500)
+        if "/rest/v1/notes" in url:
+            row = dict(json)
+            row["id"] = self._next_id
+            self._next_id += 1
+            self.rows.append(row)
+            return _FakeResponse([row], status_code=201)
+        raise AssertionError(f"unexpected POST {url}")
+
+    def get(self, url, headers=None, params=None, timeout=None):
+        self.requests.append(("GET", url, dict(params or {})))
+        if not self.healthy:
+            return _FakeResponse({"message": "boom"}, status_code=500)
+        if "/rest/v1/notes" in url:
+            hits = [r for r in self.rows if self._row_matches(params or {}, r)]
+            hits.sort(key=lambda r: r["ts"])
+            return _FakeResponse(hits, status_code=200)
+        raise AssertionError(f"unexpected GET {url}")
+
+
+def _use_supabase(monkeypatch, fake=None) -> "_FakeSupabase":
+    """Set up env + patch httpx so notes.py runs in Supabase mode against
+    an in-memory fake. Returns the fake so a test can inspect what was sent."""
+    monkeypatch.setenv("SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    import notes
+    fake = fake or _FakeSupabase()
+    monkeypatch.setattr(notes, "httpx", fake)
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+    return fake
+
+
+def test_mode_priority_prefers_supabase_over_slack(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    import notes
+    assert notes._active_mode() == "supabase"
+
+
+def test_mode_priority_prefers_supabase_over_remote(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    monkeypatch.setenv("DTI_BRAIN_URL", "http://127.0.0.1:9")
+    import notes
+    assert notes._active_mode() == "supabase"
+
+
+def test_supabase_post_note_writes_row_and_returns_shared_mode(monkeypatch):
+    fake = _use_supabase(monkeypatch)
+    out = srv.core_post_note("Jamie at Acme", tag="contacts", author="Trushi")
+    assert out["mode"] == "supabase"
+    assert out["ok"] is True
+    assert fake.requests[0][0] == "POST"
+    sent = fake.requests[0][2]
+    assert sent["tag"] == "contacts"
+    assert sent["author"] == "Trushi"
+    assert sent["text"] == "Jamie at Acme"
+
+
+def test_supabase_post_then_get_round_trips(monkeypatch):
+    _use_supabase(monkeypatch)
+    srv.core_post_note("Jamie at Acme", tag="contacts", author="Trushi")
+    srv.core_post_note("shipping parcel preset", tag="decisions", author="Riley")
+
+    got = srv.core_get_notes()
+    assert got["mode"] == "supabase"
+    texts = [n["text"] for n in got["notes"]]
+    assert "Jamie at Acme" in texts
+    assert "shipping parcel preset" in texts
+
+
+def test_supabase_get_notes_filters_by_tag(monkeypatch):
+    _use_supabase(monkeypatch)
+    srv.core_post_note("A contact", tag="contacts", author="X")
+    srv.core_post_note("A decision", tag="decisions", author="X")
+
+    got = srv.core_get_notes(tag="decisions")
+    tags = {n["tag"] for n in got["notes"]}
+    assert tags == {"decisions"}
+
+
+def test_supabase_get_notes_filters_by_since(monkeypatch):
+    fake = _use_supabase(monkeypatch)
+    # inject two rows with known timestamps by writing directly to the fake's
+    # store, so the since filter is testable without racing on time.time().
+    fake.rows.extend([
+        {"id": 1, "ts": 100.0, "author": "A", "tag": "t", "text": "old"},
+        {"id": 2, "ts": 200.0, "author": "A", "tag": "t", "text": "new"},
+    ])
+
+    got = srv.core_get_notes(since=150.0)
+    texts = [n["text"] for n in got["notes"]]
+    assert texts == ["new"]
+
+
+def test_supabase_sync_status_reports_reachable_when_table_answers(monkeypatch):
+    _use_supabase(monkeypatch)
+    out = srv.core_sync_status()
+    assert out["mode"] == "supabase"
+    assert out["reachable"] is True
+    assert "notes table reachable" in out["note"]
+
+
+def test_supabase_sync_status_reports_unreachable_when_endpoint_errors(monkeypatch):
+    _use_supabase(monkeypatch, fake=_FakeSupabase(healthy=False))
+    out = srv.core_sync_status()
+    assert out["mode"] == "supabase"
+    assert out["reachable"] is False
+
+
+def test_supabase_post_raises_when_endpoint_errors(monkeypatch):
+    # A note that fails to reach Supabase must fail loudly, never silently
+    # land only-local while claiming to be shared. This is the same discipline
+    # tested for Slack and remote modes above.
+    _use_supabase(monkeypatch, fake=_FakeSupabase(healthy=False))
+    with pytest.raises(RuntimeError):
+        srv.core_post_note("should not silently succeed", tag="test")
+
+
+def test_supabase_get_research_merges_both_research_tags(monkeypatch):
+    _use_supabase(monkeypatch)
+    srv.core_post_note("quick finding", tag="research", author="Trushi")
+    srv.core_post_note("full analysis", tag="research-writeup", author="Riley")
+    srv.core_post_note("unrelated", tag="contacts", author="X")
+
+    out = srv.core_get_research()
+    assert out["mode"] == "supabase"
+    tags = {n["tag"] for n in out["notes"]}
+    assert tags == {"research", "research-writeup"}
+    texts = [n["text"] for n in out["notes"]]
+    assert "unrelated" not in texts
+
+
 # --- the context.py escape-hatch MCP tools ----------------------------------
 # The automatic push/pull loop lives in scripts/pull_context.py and
 # push_context.py; these three tools are the on-demand way to read past the

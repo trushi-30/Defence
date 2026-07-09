@@ -8,24 +8,33 @@ plain-text facts a team wants every teammate's Claude to already know before
 it answers ("we decided X", "client Y wants Z", "run r42 is the one we're
 shipping"). This module is the honest, minimal version of that.
 
-Three modes, chosen by what is configured in the environment, checked in this
+Four modes, chosen by what is configured in the environment, checked in this
 order:
 
-  slack       (SLACK_BOT_TOKEN and SLACK_CHANNEL_ID set)  Notes are posted to
-                          and read from a Slack channel. This is the brain
-                          most teams want: nothing to host, everyone already
-                          has Slack, and the channel itself is a readable
-                          history a person can scroll, not just an agent.
+  supabase    (SUPABASE_URL and SUPABASE_KEY set)  Notes are written to and
+                          read from a Supabase project's notes table over its
+                          auto-generated PostgREST endpoint. Recommended when
+                          the team wants a shared brain without hosting a
+                          server themselves and does not need Slack's
+                          human-readable channel history. The anon key is
+                          treated as a shared team secret (see the Supabase
+                          setup in CLAUDE.md).
 
-  remote      (DTI_BRAIN_URL set, and Slack is not configured)  Notes are read
-                          from and written to the /notes endpoints of a
-                          drone-dti REST API instance running somewhere
-                          everyone can reach. Use this if the team does not
-                          want notes living in Slack.
+  slack       (SLACK_BOT_TOKEN and SLACK_CHANNEL_ID set, Supabase not
+              configured)  Notes are posted to and read from a Slack channel.
+                          Use this when the team already lives in Slack and
+                          wants the channel itself to double as scrollable
+                          history a person can read.
 
-  local-only  (neither set, the default)  Notes live in a SQLite file on this
-                          machine only. Nothing is shared. Fine for solo use,
-                          useless as a team sync.
+  remote      (DTI_BRAIN_URL set, and neither Supabase nor Slack is
+              configured)  Notes are read from and written to the /notes
+                          endpoints of a self-hosted drone-dti REST API
+                          instance. Use this if the team wants their own
+                          server rather than a hosted database.
+
+  local-only  (none of the above set, the default)  Notes live in a SQLite
+                          file on this machine only. Nothing is shared. Fine
+                          for solo use, useless as a team sync.
 
 The honesty discipline that runs through the rest of this codebase (never
 claim a number is more trustworthy than its fidelity) applies here too, just
@@ -135,10 +144,87 @@ def local_get_notes(tag: Optional[str] = None, since: Optional[float] = None,
 
 # --- remote sync via a hosted drone-dti REST instance ------------------------
 def brain_url() -> Optional[str]:
-    """The shared REST brain's base URL, if configured. Ignored when Slack is
-    configured; Slack takes priority as the simpler, no-hosting option."""
+    """The shared REST brain's base URL, if configured. Ignored when Supabase
+    or Slack is configured; those take priority as the simpler, no-server-to-
+    host options."""
     url = os.environ.get("DTI_BRAIN_URL")
     return url.rstrip("/") if url else None
+
+
+# --- Supabase as the shared brain: hosted Postgres, no server to run ---------
+# Supabase gives a hosted Postgres with an auto-generated PostgREST endpoint at
+# <SUPABASE_URL>/rest/v1/<table>. The team stores notes in a single "notes"
+# table (columns: id bigserial, ts double precision, author text, tag text,
+# text text) and every teammate's Claude reads and writes it directly using
+# the project's anon key. See CLAUDE.md's "Supabase setup" for the SQL and the
+# click-by-click.
+#
+# Access model: the anon key is treated as a shared team secret. Row-level
+# security on the notes table is expected to be OFF (or an open policy) so
+# every teammate can read and write with the same key. That is deliberately
+# simple, not deliberately safe: anyone who gets the anon key gets full read
+# and write on the notes table, so it should be shared like a password, not
+# checked into a public repo.
+
+
+def supabase_configured() -> bool:
+    """True if SUPABASE_URL and SUPABASE_KEY are both set."""
+    return bool(os.environ.get("SUPABASE_URL") and os.environ.get("SUPABASE_KEY"))
+
+
+def supabase_url() -> Optional[str]:
+    """The Supabase project's REST base URL, if configured (trailing slash
+    stripped so we can concatenate paths cleanly)."""
+    url = os.environ.get("SUPABASE_URL")
+    return url.rstrip("/") if url else None
+
+
+def _supabase_headers(prefer_representation: bool = False) -> dict:
+    key = os.environ["SUPABASE_KEY"]
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    if prefer_representation:
+        # ask PostgREST to return the inserted row so we can hand back the
+        # database-assigned id and canonical ts to the caller.
+        headers["Prefer"] = "return=representation"
+    return headers
+
+
+def _supabase_post_note(text: str, tag: str, author: str) -> dict:
+    ts = time.time()
+    url = supabase_url()
+    r = httpx.post(f"{url}/rest/v1/notes",
+                    headers=_supabase_headers(prefer_representation=True),
+                    json={"ts": ts, "author": author, "tag": tag, "text": text},
+                    timeout=5.0)
+    r.raise_for_status()
+    body = r.json()
+    row = body[0] if isinstance(body, list) and body else (body or {})
+    return {"ok": True, "id": row.get("id"), "ts": float(row.get("ts", ts)),
+            "author": row.get("author", author), "tag": row.get("tag", tag),
+            "text": row.get("text", text), "mode": "supabase"}
+
+
+def _supabase_get_notes(tag: Optional[str] = None,
+                         since: Optional[float] = None) -> List[dict]:
+    url = supabase_url()
+    params = {"select": "id,ts,author,tag,text", "order": "ts.asc",
+              "limit": "200"}
+    if tag:
+        params["tag"] = f"eq.{tag}"
+    if since:
+        params["ts"] = f"gt.{since}"
+    r = httpx.get(f"{url}/rest/v1/notes",
+                   headers=_supabase_headers(), params=params, timeout=5.0)
+    r.raise_for_status()
+    rows = r.json() or []
+    return [{"id": row["id"], "ts": float(row["ts"]),
+              "author": row["author"], "tag": row["tag"],
+              "text": row["text"]}
+             for row in rows]
 
 
 # --- Slack as the shared brain: no hosting required --------------------------
@@ -247,7 +333,13 @@ def _slack_get_notes(tag: Optional[str] = None, since: Optional[float] = None,
 
 def _active_mode() -> str:
     """Which backend post_note/get_notes/sync_status will actually use, in
-    priority order: slack, then remote REST, then local-only."""
+    priority order: supabase, then slack, then remote REST, then local-only.
+    Supabase wins when configured because it is the recommended default for
+    a team that does not want to host a server; a teammate mid-migration who
+    still has Slack env vars set will silently move over to Supabase, which is
+    the intended behavior."""
+    if supabase_configured():
+        return "supabase"
     if slack_configured():
         return "slack"
     if brain_url():
@@ -272,6 +364,26 @@ def sync_status() -> dict:
         return {"mode": f"{mode}-configured", "url": None, "reachable": False,
                 "note": "httpx is not installed, so the shared brain cannot be "
                         "reached even though it is configured. pip install httpx>=0.27"}
+
+    if mode == "supabase":
+        url = supabase_url()
+        try:
+            r = httpx.get(f"{url}/rest/v1/notes",
+                           headers=_supabase_headers(),
+                           params={"select": "id", "limit": "1"}, timeout=3.0)
+            reachable = r.status_code == 200
+            if reachable:
+                note = "connected to Supabase, notes table reachable"
+            else:
+                note = (f"Supabase responded with HTTP {r.status_code}; the "
+                        "notes table may not exist yet, or the anon key is "
+                        "missing the select/insert grants. See CLAUDE.md's "
+                        "Supabase setup section.")
+        except Exception as exc:
+            reachable = False
+            note = f"Supabase unreachable: {exc}"
+        return {"mode": "supabase", "url": url, "reachable": reachable,
+                "note": note}
 
     if mode == "slack":
         channel = os.environ["SLACK_CHANNEL_ID"]
@@ -310,9 +422,10 @@ def get_research(since: Optional[float] = None) -> dict:
     """
     Read everything in the research channel, both quick research notes and
     longer research writeups, regardless of which of the two tags posted
-    each one. Only meaningful in Slack mode; in remote or local-only mode this
-    is the same as get_notes(tag="research") plus get_notes(tag="research-writeup")
-    combined, since there is no separate channel concept outside Slack.
+    each one. Only meaningful in Slack mode, which has a real dedicated
+    channel; in supabase/remote/local-only mode this is the same as
+    get_notes(tag="research") plus get_notes(tag="research-writeup") combined,
+    since none of those backends has a separate channel concept, only tags.
     """
     mode = _active_mode()
 
@@ -329,7 +442,9 @@ def get_research(since: Optional[float] = None) -> dict:
             raise RuntimeError(f"could not read research notes from Slack: {exc}")
         return {"mode": "slack", "channel": channel, "notes": notes}
 
-    # remote or local-only: no separate channel, so merge both research tags
+    # supabase, remote, or local-only: no separate channel, so merge the two
+    # research tags. The mode field on the result echoes whichever backend
+    # actually ran, so a caller can still tell them apart.
     quick = get_notes(tag="research", since=since)
     writeups = get_notes(tag="research-writeup", since=since)
     merged = sorted(quick["notes"] + writeups["notes"], key=lambda n: n["ts"])
@@ -357,6 +472,16 @@ def post_note(text: str, tag: str = "general", author: str = "unknown") -> dict:
             "cannot reach the shared brain. pip install httpx>=0.27, or unset "
             "the relevant environment variables to write locally on purpose."
         )
+
+    if mode == "supabase":
+        try:
+            return _supabase_post_note(text, tag, author)
+        except Exception as exc:
+            raise RuntimeError(
+                f"could not post to Supabase: {exc}. The note was NOT saved "
+                "anywhere, local or shared, so retry once Supabase is "
+                "reachable rather than assuming it went through."
+            )
 
     if mode == "slack":
         try:
@@ -401,6 +526,13 @@ def get_notes(tag: Optional[str] = None, since: Optional[float] = None) -> dict:
             "be read from the shared brain. pip install httpx>=0.27."
         )
 
+    if mode == "supabase":
+        try:
+            return {"mode": "supabase",
+                     "notes": _supabase_get_notes(tag, since)}
+        except Exception as exc:
+            raise RuntimeError(f"could not read notes from Supabase: {exc}")
+
     if mode == "slack":
         try:
             return {"mode": "slack", "notes": _slack_get_notes(tag, since)}
@@ -424,9 +556,10 @@ def get_notes(tag: Optional[str] = None, since: Optional[float] = None) -> dict:
 
 if __name__ == "__main__":
     # smoke test: local mode only, never touches the network
-    if os.environ.get("DTI_BRAIN_URL") or os.environ.get("SLACK_BOT_TOKEN"):
-        print("A shared brain is configured (DTI_BRAIN_URL or SLACK_BOT_TOKEN); "
-              "unset it to run this local smoke test.")
+    if (os.environ.get("SUPABASE_URL") or os.environ.get("DTI_BRAIN_URL")
+            or os.environ.get("SLACK_BOT_TOKEN")):
+        print("A shared brain is configured (SUPABASE_URL, DTI_BRAIN_URL, or "
+              "SLACK_BOT_TOKEN); unset it to run this local smoke test.")
     else:
         smoke_db = os.path.join(_default_store_dir(), "_notes_smoke.db")
         if os.path.exists(smoke_db):

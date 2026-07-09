@@ -131,12 +131,30 @@ text, not physics, and carry no fidelity number. Do not conflate the two.
 
 ### Architecture
 
-Three ways to run the shared brain, picked automatically by what is
-configured in the environment (checked in this order: Slack, then the hosted
-REST brain, then local-only as the fallback nobody has to set up on purpose).
-Slack is the recommended default: nothing to host, everyone already has an
-account, and the channel is a real conversation a human can scroll too, not
-just an agent-only store.
+Four ways to run the shared brain, picked automatically by what is configured
+in the environment (checked in this order: Supabase, then Slack, then the
+self-hosted REST brain, then local-only as the fallback nobody has to set up
+on purpose). Supabase is the recommended default when the team just wants a
+shared brain and does not already live in Slack: nothing to host, one hosted
+Postgres row per note, and every teammate reads and writes it directly with
+the project's anon key. Slack is the recommended default when the team wants
+the notes stream to also be a scrollable channel a human can read.
+
+```
+Person A's Claude              Person B's Claude              Person C's Claude
+   (local MCP server)             (local MCP server)             (local MCP server)
+   SUPABASE_URL set                 SUPABASE_URL set                 SUPABASE_URL set
+   SUPABASE_KEY set                 SUPABASE_KEY set                 SUPABASE_KEY set
+        |                               |                               |
+        |    post_note / get_notes over the project's REST endpoint     |
+        +---------------------+---------------------+-------------------+
+                              v
+                     one Supabase project
+                     the notes table is the shared brain
+```
+
+If the team already lives in Slack, the same architecture works with a Slack
+channel doubling as the brain:
 
 ```
 Person A's Claude              Person B's Claude              Person C's Claude
@@ -151,9 +169,8 @@ Person A's Claude              Person B's Claude              Person C's Claude
                      the shared brain, readable by humans too
 ```
 
-If the team would rather not put notes in Slack, the same architecture works
-with a self-hosted REST instance instead, swapping Slack's two environment
-variables for one:
+If the team would rather host its own server instead, the same architecture
+works with a self-hosted REST instance, swapping to one environment variable:
 
 ```
 Person A's Claude              Person B's Claude              Person C's Claude
@@ -181,17 +198,24 @@ shared, and `sync_status` says so plainly.
 ### The pieces, and where they live
 
 - `src/notes.py`, the sync logic, in priority order:
-  - **Slack mode** (`SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` set): `post_note`
-    posts a formatted line (`*[tag]* _author_: text`) to the channel via
-    `chat.postMessage`; `get_notes` reads real channel history via
-    `conversations.history` and parses that same format back out, quietly
-    skipping any ordinary human message that is not in note format.
-  - **Remote mode** (`DTI_BRAIN_URL` set, Slack not configured): every
-    `post_note` / `get_notes` call becomes an HTTP call to that URL's
-    `/notes` endpoints instead of writing locally.
-  - **Local-only** (neither set): SQLite on this machine, no network, no
+  - **Supabase mode** (`SUPABASE_URL` and `SUPABASE_KEY` set): `post_note`
+    inserts one row into the project's `notes` table via its auto-generated
+    PostgREST endpoint (`<url>/rest/v1/notes`), `get_notes` selects and
+    filters rows the same way (`tag=eq.<tag>`, `ts=gt.<since>`,
+    `order=ts.asc`). The anon key is treated as a shared team secret; the
+    setup SQL turns row-level security off so every teammate reads and writes
+    with the same key.
+  - **Slack mode** (`SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` set, Supabase not
+    configured): `post_note` posts a formatted line (`*[tag]* _author_: text`)
+    to the channel via `chat.postMessage`; `get_notes` reads real channel
+    history via `conversations.history` and parses that same format back out,
+    quietly skipping any ordinary human message that is not in note format.
+  - **Remote mode** (`DTI_BRAIN_URL` set, neither Supabase nor Slack
+    configured): every `post_note` / `get_notes` call becomes an HTTP call to
+    that URL's `/notes` endpoints instead of writing locally.
+  - **Local-only** (nothing set): SQLite on this machine, no network, no
     sharing.
-  - None of the three silently downgrades to a weaker one. If the configured
+  - None of the four silently downgrades to a weaker one. If the configured
     shared mode is unreachable, `post_note` and `get_notes` raise, because a
     note that looks shared but only landed on one laptop (or never posted at
     all) is worse than an honest failure.
@@ -204,13 +228,51 @@ shared, and `sync_status` says so plainly.
   tool in this file. They do not know or care which of the three modes is
   active; that is entirely `notes.py`'s job.
 - `tests/test_mcp_server.py` and `tests/test_rest_api.py` both have notes
-  coverage: local round trip, the since filter, mode priority (Slack wins over
-  remote), Slack post/get against a mocked Slack API, and the "unreachable
-  brain raises rather than fakes success" case for both shared modes.
+  coverage: local round trip, the since filter, mode priority (Supabase wins
+  over Slack, Slack wins over remote), Slack post/get against a mocked Slack
+  API, Supabase post/get/sync-status against a mocked PostgREST endpoint, and
+  the "unreachable brain raises rather than fakes success" case for every
+  shared mode.
+- `scripts/supabase_setup.sql`, the schema and permissions the Supabase
+  project needs before any teammate can point at it. Paste it into the
+  Supabase SQL editor once, per project.
 
 ### Getting the shared brain actually running
 
-**Slack (recommended):**
+**Supabase (recommended when the team is not already living in Slack):**
+1. Sign in at supabase.com and create a new project. Name it whatever you
+   like, pick a region close to the team, and save the database password
+   somewhere safe (you will not need it for this, but Supabase will not show
+   it to you again).
+2. Once the project is ready, open the **SQL Editor** in the Supabase
+   dashboard, paste in the contents of `scripts/supabase_setup.sql`, and
+   run it. That creates the `notes` table, its two indexes, and turns row-
+   level security off so the shared anon key can read and write it directly.
+3. Open **Project Settings > API** and copy two values:
+   - the **Project URL** (something like `https://xxxxxxxx.supabase.co`)
+   - the **anon public key** (a long `eyJ...` JWT)
+
+   Do not copy the `service_role` key, that one bypasses row-level security
+   and should never be handed out to a teammate's laptop.
+4. Share those two values with the team the way you would share a password
+   (a real secrets manager, or at least an encrypted channel, not a public
+   repo). Every teammate sets them before starting their own `mcp_server.py`:
+   ```bash
+   export SUPABASE_URL=https://xxxxxxxx.supabase.co
+   export SUPABASE_KEY=eyJ...        # anon public key
+   ```
+   In PowerShell:
+   ```powershell
+   $env:SUPABASE_URL = "https://xxxxxxxx.supabase.co"
+   $env:SUPABASE_KEY = "eyJ..."
+   ```
+5. Sanity check: `python -c "import notes, json; print(json.dumps(notes.sync_status()))"`
+   should print `"mode": "supabase"` and `"reachable": true`. If it says
+   reachable is false with an HTTP status message, the notes table probably
+   was not created (step 2), or a different SUPABASE_URL/SUPABASE_KEY pair
+   was pasted (step 4).
+
+**Slack (recommended when the team already lives in Slack):**
 1. Create a Slack app at api.slack.com/apps, add the `chat:write` and
    `channels:history` scopes (`groups:history` instead if the channel is
    private), install it to the workspace, and invite the bot into the channel
@@ -230,6 +292,10 @@ shared, and `sync_status` says so plainly.
    in the main channel, which works but mixes research into the same stream
    as contacts and decisions.
 4. That's it, no server to host. The channels themselves are now the brain.
+
+Only one shared mode is active at a time; if both Supabase and Slack env vars
+are set on the same machine, Supabase wins. Unset the ones you are not using
+so `sync_status` reflects reality.
 
 **Self-hosted REST (if the team does not want notes in Slack):**
 
@@ -256,8 +322,8 @@ export DTI_BRAIN_URL=https://wherever-that-instance-is-reachable
 
 - **Check `sync_status` once, near the start of a session that might touch
   team context.** Do not assume `post_note` reached anyone until you know
-  `sync_status` says `"reachable": True` (mode will be `"slack"` or
-  `"remote"` depending on what is configured).
+  `sync_status` says `"reachable": True` (mode will be `"supabase"`,
+  `"slack"`, or `"remote"` depending on what is configured).
 - **Before answering a question about a contact, a client, a decision, or a
   project, call `get_notes`** with the matching tag. Do not answer from
   assumption if the brain already has the real answer.
@@ -314,8 +380,9 @@ properly, not something to route around.
 They need exactly three things:
 1. This repo (`CLAUDE.md` loads automatically, no command to remember).
 2. The shared brain's environment variables, whichever mode the team uses:
+   Supabase (`SUPABASE_URL` and `SUPABASE_KEY`, the project's anon key),
    Slack (`SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID`, and `SLACK_RESEARCH_CHANNEL_ID`
-   if the team has a dedicated research channel) or the self-hosted fallback
+   if the team has a dedicated research channel), or the self-hosted fallback
    (`DTI_BRAIN_URL`).
 3. Their own local `mcp_server.py`, registered the normal way (`claude mcp
    add drone-dti -- /path/to/.venv/bin/python /path/to/src/mcp_server.py`).
