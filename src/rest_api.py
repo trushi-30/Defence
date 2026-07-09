@@ -163,7 +163,7 @@ def _guard(fn, *args, **kwargs):
 @app.get("/health", tags=["meta"])
 def health() -> dict:
     """Liveness probe. Returns the service name and how many tools it serves."""
-    return {"status": "ok", "service": "drone-dti", "endpoints": 13}
+    return {"status": "ok", "service": "drone-dti", "endpoints": 15}
 
 
 @app.get("/presets", tags=["meta"])
@@ -312,6 +312,48 @@ def run_design(body: RunDesignBody) -> dict:
     return _guard(core.core_run_design, body.brief, body.preset, body.overrides,
                   body.answers, body.n_scenarios, body.population,
                   body.generations, body.approver, body.threshold)
+
+
+# --- shared-brain context sync ----------------------------------------------
+# The /context endpoints are what pull_context.py / push_context.py hit over
+# HTTP. The REST server IS the shared brain (not a client of one) and always
+# writes to its own local SQLite (context.db), by design, exactly like the
+# notes.py precedent. See src/context.py and scripts/pull_context.py.
+class ContextPostBody(BaseModel):
+    user: str = Field(..., description="Which person this entry came from.")
+    kind: str = Field("turn_summary",
+                       description="turn_summary, decision, fact, or manual_note.")
+    text: str = Field(..., description="The entry itself, plain prose.")
+    session_id: Optional[str] = Field(
+        None, description="Which Claude Code session produced this entry.")
+
+
+@app.post("/context", tags=["brain"])
+def post_context(body: ContextPostBody) -> dict:
+    """
+    Append one context entry to the shared brain. Called by every teammate's
+    Stop hook (scripts/push_context.py) after Claude finishes a turn, so the
+    entry lands here before the other person's next UserPromptSubmit hook
+    pulls it. Also called by the escape-hatch MCP tool post_manual_note when
+    a person deliberately wants to flag a decision or fact.
+    """
+    from context import local_post_context
+    return local_post_context(body.user, body.kind, body.text, body.session_id)
+
+
+@app.get("/context", tags=["brain"])
+def get_context(since: Optional[float] = None,
+                user: Optional[str] = None,
+                exclude_user: Optional[str] = None) -> dict:
+    """
+    Read entries newer than `since` (unix seconds), optionally filtered to
+    exactly one user's entries or to everyone-except-one-user. The common
+    pull the SessionStart / UserPromptSubmit hook makes is
+    exclude_user=<self>&since=<last_pull_ts>, which is exactly "what did the
+    OTHER person do since I last checked."
+    """
+    from context import local_get_context
+    return {"entries": local_get_context(since, user, exclude_user)}
 
 
 if __name__ == "__main__":

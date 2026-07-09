@@ -1016,6 +1016,51 @@ def core_sync_status() -> dict:
     return notes.sync_status()
 
 
+# --- shared-brain context sync: the automatic Claude Code hook stream --------
+# The three tools below are the on-demand escape hatch for the automatic
+# push/pull loop the hook scripts run. The loop itself does NOT go through
+# these tools (see scripts/pull_context.py and push_context.py), because
+# section 6.4 of the brief is specific: the hooks are the deterministic path,
+# these MCP tools are the "the digest is not enough, let me actually dig" path
+# for a person who wants to read past the auto-injected window or flag
+# something deliberately outside the auto-summary stream.
+def core_post_manual_note(text: str, user: str = "unknown",
+                          kind: str = "manual_note") -> dict:
+    """
+    Deliberately flag one entry to the shared brain, distinct from the
+    automatic turn summaries the Stop hook posts. Use this when the person
+    wants a specific decision, fact, or note to persist as its own entry
+    rather than as part of the "USER: ... CLAUDE: ..." pair the Stop hook
+    would produce.
+    """
+    import context
+    return context.post_context(user, kind, text)
+
+
+def core_get_full_context(since: Optional[float] = None,
+                          user: Optional[str] = None) -> dict:
+    """
+    Read everything in the shared brain, optionally filtered to entries
+    newer than a since timestamp or to one user's entries. The escape
+    hatch for when the hook-injected digest is not enough and the person
+    wants to dig into the full history.
+    """
+    import context
+    return context.get_context(since=since, user=user)
+
+
+def core_context_sync_status() -> dict:
+    """
+    Report the shared-brain context sync mode (remote if DTI_BRAIN_URL is
+    set and answers, else local) and whether a configured remote brain is
+    actually reachable. Distinct from core_sync_status, which reports on
+    the notes.py / Slack channel; this reports on the context.py / /context
+    endpoint that the auto push/pull hooks use.
+    """
+    import context
+    return context.sync_status()
+
+
 # --- MCP transport layer (thin) ----------------------------------------------
 def build_server():
     """
@@ -1229,6 +1274,39 @@ def build_server():
         rest of the team.
         """
         return core_sync_status()
+
+    @server.tool()
+    def post_manual_note(text: str, user: str = "unknown",
+                         kind: str = "manual_note") -> dict:
+        """
+        Deliberately flag one entry into the shared-brain context stream
+        (the one Claude Code's Stop hook posts automatic turn summaries to),
+        distinct from those auto-summaries. Use this when you and the person
+        want a specific decision, fact, or note to persist as its own entry
+        rather than mixed into the "USER/CLAUDE" pair the Stop hook produces.
+        """
+        return core_post_manual_note(text, user, kind)
+
+    @server.tool()
+    def get_full_context(since: Optional[float] = None,
+                         user: Optional[str] = None) -> dict:
+        """
+        Read the whole shared-brain context stream (turn summaries + any
+        manual notes), optionally filtered by since timestamp (unix seconds)
+        or by exactly one user. The escape hatch for when the auto-injected
+        pull digest is not enough and you actually want to dig.
+        """
+        return core_get_full_context(since, user)
+
+    @server.tool()
+    def context_sync_status() -> dict:
+        """
+        Report whether the shared-brain context stream is remote (DTI_BRAIN_URL
+        set and reachable) or local-only, distinct from sync_status which
+        reports on the notes.py / Slack channel. Check this if the auto-pull
+        digest looks silent to confirm the brain URL is set and answers.
+        """
+        return core_context_sync_status()
 
     return server
 

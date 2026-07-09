@@ -601,3 +601,59 @@ def test_sync_status_notes_missing_research_channel(monkeypatch):
     out = srv.core_sync_status()
     assert out["research_channel"] is None
     assert "fall back to the main channel" in out["note"]
+
+
+# --- the context.py escape-hatch MCP tools ----------------------------------
+# The automatic push/pull loop lives in scripts/pull_context.py and
+# push_context.py; these three tools are the on-demand way to read past the
+# auto-injected window or flag something outside the auto-summary stream. The
+# storage layer is covered in test_context.py; here we only check that the
+# MCP wrappers dispatch to it, keep their default arguments honest, and
+# report the sync state correctly.
+def test_context_sync_status_reports_local_when_unconfigured(monkeypatch):
+    monkeypatch.delenv("DTI_BRAIN_URL", raising=False)
+    out = srv.core_context_sync_status()
+    assert out["mode"] == "local"
+    assert out["reachable"] is True
+    assert out["url"] is None
+
+
+def test_post_manual_note_writes_and_get_full_context_reads_locally(
+        monkeypatch, tmp_path):
+    monkeypatch.delenv("DTI_BRAIN_URL", raising=False)
+    import context
+    monkeypatch.setattr(context, "CONTEXT_DB_PATH", str(tmp_path / "context.db"))
+
+    posted = srv.core_post_manual_note("a decision worth persisting",
+                                        user="pytest")
+    assert posted["mode"] == "local"
+    assert posted["ok"] is True
+    # default kind for a manual note is manual_note, not turn_summary
+    assert posted["kind"] == "manual_note"
+
+    fetched = srv.core_get_full_context()
+    assert fetched["mode"] == "local"
+    texts = [e["text"] for e in fetched["entries"]]
+    assert "a decision worth persisting" in texts
+
+
+def test_get_full_context_since_and_user_filters_forwarded(monkeypatch, tmp_path):
+    monkeypatch.delenv("DTI_BRAIN_URL", raising=False)
+    import context
+    monkeypatch.setattr(context, "CONTEXT_DB_PATH", str(tmp_path / "context.db"))
+
+    srv.core_post_manual_note("alice fact", user="alice")
+    srv.core_post_manual_note("bob fact", user="bob")
+    only_alice = srv.core_get_full_context(user="alice")
+    assert [e["text"] for e in only_alice["entries"]] == ["alice fact"]
+
+
+def test_post_manual_note_raises_when_remote_configured_but_unreachable(
+        monkeypatch):
+    # same honesty discipline as core_post_note: a manual note that cannot
+    # reach a configured remote brain must fail loudly, never silently land
+    # only-local while pretending to be shared. (The automatic hook path is
+    # the one that swallows failures, deliberately; see push_context.py.)
+    monkeypatch.setenv("DTI_BRAIN_URL", "http://127.0.0.1:1")
+    with pytest.raises(RuntimeError):
+        srv.core_post_manual_note("should not silently succeed")
