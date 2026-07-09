@@ -1,34 +1,37 @@
 #!/usr/bin/env python3
 """
-push_context.py - Claude Code Stop hook script that posts a short summary
-of the turn that just finished to the shared brain, so the OTHER person's
-next UserPromptSubmit pull picks it up automatically.
+push_context.py - Claude Code Stop hook script that inserts a short summary
+of the turn that just finished into the Supabase turn_summaries table, so
+the OTHER person's next UserPromptSubmit pull picks it up automatically.
 
-Wired into Stop in ~/.claude/settings.json (see pull_context.py for the
-full snippet with all three hooks together).
+Wired into Stop in .claude/settings.json (see pull_context.py for the full
+snippet with all three hooks together).
 
-The summary strategy is deliberately the CHEAP PAIR (section 6.3 of the
-brief): take the last user message and the last assistant message,
-truncate each to ~200 characters, post them verbatim. No extra API call,
-no lossy compression, no cost per turn. "What did they actually say"
-beats a paraphrased summary for two-person use where every entry is
-short-lived anyway. Compression (a Haiku call to summarize a turn) is a
-later upgrade to add only once turn volume is high enough that raw pairs
-start crowding out useful context.
+The summary strategy is the CHEAP PAIR: take the last user message and the
+last assistant message, truncate each to about 200 characters, insert them
+verbatim. No extra API call, no lossy compression, no cost per turn. "What
+did they actually say" beats a paraphrased summary for two-person use where
+every entry is short-lived anyway. Compression (a Haiku call to summarize a
+turn) is a later upgrade to add only once turn volume is high enough that
+raw pairs start crowding out useful context.
 
-Environment (both required; if either is missing the script does nothing
-and exits 0, matching pull_context.py's "not configured, quiet" mode):
+Environment (all three required for the hook to actually do anything; if
+any is missing the script does nothing and exits 0, matching
+pull_context.py's "not configured, quiet" mode):
 
-  BRAIN_URL   base URL of the shared brain.
-  BRAIN_USER  this person's identity.
+  SUPABASE_URL   base URL of the team's Supabase project.
+  SUPABASE_KEY   the project's anon public key.
+  DTI_USER       this person's identity, so the other person's pull can
+                 filter this person's own turns out. Falls back to the OS
+                 USERNAME (Windows) or USER (Unix) if not explicitly set,
+                 so a teammate does not have to set an extra env var just
+                 to be identifiable.
 
-Exit code policy: ALWAYS 0. A brief brain outage should never make a
+Exit code policy: ALWAYS 0. A brief Supabase outage should never make a
 person's turn look broken; the failure gets logged to stderr and the next
-Stop hook will succeed. This is the same log-and-continue policy as
-pull_context.py, and for the same reason: a missed turn summary is
-recoverable, a session that keeps breaking on brain hiccups is not.
+Stop hook will succeed. Same log-and-continue policy as pull_context.py.
 
-Uses stdlib only (urllib, json). No httpx dependency for hook run time.
+Uses stdlib only (urllib, json). No httpx dependency at hook run time.
 """
 
 from __future__ import annotations
@@ -40,19 +43,26 @@ import urllib.error
 import urllib.request
 
 
-# Section 6.3 of the brief: about 200 characters per side. Enough to
-# recognise the exchange, short enough that a chatty session does not
-# blow past useful context after a few dozen turns.
+# About 200 characters per side. Enough to recognise the exchange, short
+# enough that a chatty session does not blow past useful context after a
+# few dozen turns.
 TRUNCATE = 200
 
 
+def _dti_user() -> str:
+    """This person's identity for turn summaries. Explicit DTI_USER wins,
+    then the OS-provided username, then 'unknown' as an honest fallback."""
+    return (os.environ.get("DTI_USER")
+            or os.environ.get("USERNAME")
+            or os.environ.get("USER")
+            or "unknown")
+
+
 def _extract_content(msg) -> str:
-    """
-    Pull the plain-text content out of a Claude Code transcript record.
+    """Pull the plain-text content out of a Claude Code transcript record.
     Accepts a few shapes defensively (top-level content, nested under
-    "message", or a list of {"text": ...} blocks) so a change to the
-    transcript format does not silently produce empty summaries.
-    """
+    'message', or a list of {'text': ...} blocks) so a change to the
+    transcript format does not silently produce empty summaries."""
     content = msg.get("content") or (msg.get("message") or {}).get("content")
     if isinstance(content, str):
         return content
@@ -66,12 +76,10 @@ def _extract_content(msg) -> str:
 
 
 def _read_last_user_message(transcript_path: str):
-    """
-    Return the last user message text in the transcript file, or None if
-    the file cannot be read. The Stop hook fires after the assistant
+    """Return the last user message text in the transcript file, or None
+    if the file cannot be read. The Stop hook fires after the assistant
     turn, so the last user message in the transcript is the one that
-    prompted this response.
-    """
+    prompted this response."""
     if not transcript_path or not os.path.exists(transcript_path):
         return None
     try:
@@ -96,10 +104,11 @@ def _truncate(text, n=TRUNCATE):
 
 
 def main() -> int:
-    url = os.environ.get("BRAIN_URL")
-    user = os.environ.get("BRAIN_USER")
-    if not url or not user:
+    url = os.environ.get("SUPABASE_URL")
+    key = os.environ.get("SUPABASE_KEY")
+    if not url or not key:
         return 0
+    user = _dti_user()
 
     try:
         payload = json.loads(sys.stdin.read() or "{}")
@@ -125,16 +134,28 @@ def main() -> int:
 
     text = f"USER: {user_short}\nCLAUDE: {asst_short}"
 
-    body = json.dumps({"user": user, "kind": "turn_summary", "text": text,
-                        "session_id": session_id}).encode("utf-8")
-    req = urllib.request.Request(f"{url.rstrip('/')}/context", data=body,
-                                  headers={"Content-Type": "application/json"},
-                                  method="POST")
+    body = json.dumps({
+        "session_id": session_id,
+        "author": user,
+        "kind": "turn_summary",
+        "text": text,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/rest/v1/turn_summaries",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "apikey": key,
+            "Authorization": f"Bearer {key}",
+            "Prefer": "return=minimal",
+        },
+        method="POST",
+    )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             resp.read()
     except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-        print(f"[push_context] brain unreachable: {exc}", file=sys.stderr)
+        print(f"[push_context] Supabase unreachable: {exc}", file=sys.stderr)
         return 0
     return 0
 

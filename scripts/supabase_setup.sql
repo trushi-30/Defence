@@ -34,3 +34,31 @@ alter table notes disable row level security;
 -- 401 Unauthorized. The sequence grant is what lets INSERT pick the next id.
 grant select, insert on notes to anon, authenticated;
 grant usage, select on sequence notes_id_seq to anon, authenticated;
+
+
+-- ---------------------------------------------------------------------------
+-- turn_summaries: the firehose of every Claude Code turn every teammate
+-- takes, so a session opening in one chat can pull down what the other
+-- person was just working on. Kept separate from `notes` on purpose:
+-- `notes` is curated (dozens of rows), `turn_summaries` is high-volume
+-- (thousands per day if the team chats a lot), and mixing them would
+-- drown the curated stream on every get_notes call. push_context.py
+-- writes to this table on Stop; pull_context.py reads from it on
+-- SessionStart and UserPromptSubmit, filtering out the reader's own
+-- entries.
+-- ---------------------------------------------------------------------------
+create table if not exists turn_summaries (
+    id         bigserial primary key,
+    ts         double precision not null default extract(epoch from now()),
+    session_id text,
+    author     text             not null,
+    kind       text             not null default 'turn_summary',
+    text       text             not null
+);
+
+create index if not exists idx_turn_summaries_ts     on turn_summaries(ts);
+create index if not exists idx_turn_summaries_author on turn_summaries(author);
+
+alter table turn_summaries disable row level security;
+grant select, insert on turn_summaries to anon, authenticated;
+grant usage, select on sequence turn_summaries_id_seq to anon, authenticated;

@@ -246,6 +246,26 @@ shared, and `sync_status` says so plainly.
   cleanly. Deliberately not wired into UserPromptSubmit: notes are a
   small curated stream, so pulling the whole state at session open is
   enough, and re-pulling every keystroke would burn tokens for no gain.
+- `scripts/push_context.py` and `scripts/pull_context.py`, the two hook
+  scripts that sync the CHAT ITSELF (every turn each person takes in
+  their own Claude Code session, not just curated notes) to the same
+  Supabase project's `turn_summaries` table. `push_context.py` fires on
+  Stop, reads the last user message and the last assistant message,
+  truncates each to about 200 characters, and POSTs the pair to
+  `/rest/v1/turn_summaries`. `pull_context.py` fires on SessionStart and
+  UserPromptSubmit, GETs turn summaries newer than a per-user last-pull
+  marker and NOT authored by this person, and prints them for context
+  injection. Identity for both scripts is `DTI_USER`, falling back to the
+  OS-provided USERNAME (Windows) or USER (Unix) so a teammate does not
+  have to set a fourth env var. Same design contract as `pull_notes.py`:
+  stdlib only, silent when Supabase is not configured, exit 0 on any
+  sync hiccup so a session never fails to start on a network flake.
+- `.mcp.json` at the repo root registers the `drone-dti` MCP server with
+  any Claude Code instance that opens this repo. Command is `python`
+  and args are `src/mcp_server.py`, so anyone on the team gets the
+  physics tools plus `post_note` / `get_notes` / `sync_status` without
+  running a setup command. A machine where `python` does not resolve
+  can override with a local `claude mcp add`.
 
 ### Getting the shared brain actually running
 
@@ -394,8 +414,15 @@ They need exactly three things:
    Slack (`SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID`, and `SLACK_RESEARCH_CHANNEL_ID`
    if the team has a dedicated research channel), or the self-hosted fallback
    (`DTI_BRAIN_URL`).
-3. Their own local `mcp_server.py`, registered the normal way (`claude mcp
-   add drone-dti -- /path/to/.venv/bin/python /path/to/src/mcp_server.py`).
+3. Nothing more for the MCP server: the checked-in `.mcp.json` at the repo
+   root auto-registers `drone-dti` with Claude Code on clone (command is
+   `python`, args `src/mcp_server.py`, so a working Python on PATH is the
+   only requirement). If `python` does not resolve on their machine they
+   can override once locally with `claude mcp add drone-dti -- <absolute
+   python path> <absolute src/mcp_server.py path>`.
 
-Their first session's first `get_notes` call catches them up on everything
-the team already knows. No separate onboarding document, no manual command.
+Their first session's first `get_notes` call catches them up on the
+curated shared brain, and the SessionStart hooks (`pull_context.py` and
+`pull_notes.py`) inject the last hour of turn summaries and the whole
+notes table before their first message even lands. No separate onboarding
+document, no manual command.

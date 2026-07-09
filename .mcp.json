@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "drone-dti": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["src/mcp_server.py"]
+    }
+  }
+}
