@@ -236,6 +236,16 @@ shared, and `sync_status` says so plainly.
 - `scripts/supabase_setup.sql`, the schema and permissions the Supabase
   project needs before any teammate can point at it. Paste it into the
   Supabase SQL editor once, per project.
+- `scripts/pull_notes.py`, a Claude Code SessionStart hook (registered in
+  `.claude/settings.json` alongside `pull_context.py`). When a session
+  opens, it reads the current state of the Supabase notes table and prints
+  a short digest to stdout, which Claude Code injects into the first
+  turn's context automatically. Stdlib only (urllib, json) and silent when
+  Supabase is not configured, matching `pull_context.py`'s design
+  contract so a session in Slack, remote, or local-only mode still starts
+  cleanly. Deliberately not wired into UserPromptSubmit: notes are a
+  small curated stream, so pulling the whole state at session open is
+  enough, and re-pulling every keystroke would burn tokens for no gain.
 
 ### Getting the shared brain actually running
 

@@ -299,3 +299,94 @@ def test_push_context_silent_on_brain_error(monkeypatch, tmp_path):
             "last_assistant_message": "hey"}))):
         rc = mod.main()
     assert rc == 0
+
+
+# --- pull_notes.py ----------------------------------------------------------
+# The SessionStart companion that pulls the Supabase shared-brain notes and
+# prints them for context injection. Same design contract as pull_context.py:
+# stdlib only, silent when the mode is not configured, exit 0 on failure.
+def test_pull_notes_exits_quiet_when_env_missing(monkeypatch, capsys):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    mod = _load("pull_notes.py")
+    rc = mod.main()
+    assert rc == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_pull_notes_prints_digest_oldest_first(monkeypatch, capsys):
+    monkeypatch.setenv("SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    mod = _load("pull_notes.py")
+
+    # Supabase hands rows back newest first (ts.desc), so pass them in that
+    # order and confirm the digest re-sorts to oldest first for readability.
+    rows = [
+        {"id": 2, "ts": 1700000200.0, "author": "Riley", "tag": "decisions",
+         "text": "shipping the parcel preset for the demo"},
+        {"id": 1, "ts": 1700000100.0, "author": "Trushi", "tag": "contacts",
+         "text": "Jamie at Acme"},
+    ]
+
+    class _FakeResp:
+        def read(self): return json.dumps(rows).encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def _fake_urlopen(req, timeout=5):
+        # notes.py posts, this one only reads; confirm the auth headers ride
+        # along and the query string matches the PostgREST filter we send.
+        assert req.headers["Apikey"] == "anon-key"
+        assert req.headers["Authorization"] == "Bearer anon-key"
+        assert "order=ts.desc" in req.full_url
+        assert "limit=100" in req.full_url
+        return _FakeResp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen)
+    rc = mod.main()
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Shared team brain" in out
+    # oldest first: Trushi's contact note appears before Riley's decision.
+    trushi_at = out.index("Jamie at Acme")
+    riley_at = out.index("shipping the parcel preset")
+    assert trushi_at < riley_at
+    # tag and author both surface so the assistant can route the note.
+    assert "contacts @ Trushi" in out
+    assert "decisions @ Riley" in out
+
+
+def test_pull_notes_silent_on_supabase_error(monkeypatch, capsys):
+    """Session must not break on a Supabase hiccup; log to stderr, exit 0,
+    inject nothing this turn."""
+    monkeypatch.setenv("SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    mod = _load("pull_notes.py")
+
+    def _boom(*a, **kw):
+        raise mod.urllib.error.URLError("supabase down")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _boom)
+    rc = mod.main()
+    assert rc == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_pull_notes_digest_truncates_huge_notes():
+    """A giant research-writeup should not swallow the whole context
+    window; each note truncates to 800 chars."""
+    mod = _load("pull_notes.py")
+    huge = "x" * 5000
+    out = mod._digest([{"ts": time.time(), "author": "Riley", "tag": "research",
+                         "text": huge}])
+    lines = [l for l in out.splitlines() if l]
+    assert len(lines) == 2  # header + one entry
+    assert "..." in lines[1]
+    assert len(lines[1]) < 900  # 800 payload + prefix + ellipsis
+
+
+def test_pull_notes_digest_empty_when_no_notes():
+    """No notes yet means no injection at all (not even a header), so a
+    fresh session on a brand new Supabase project stays quiet."""
+    mod = _load("pull_notes.py")
+    assert mod._digest([]) == ""
