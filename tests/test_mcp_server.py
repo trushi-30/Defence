@@ -44,6 +44,34 @@ def test_unknown_override_field_rejected():
         srv._build_spec("parcel", {"warhead_kg": 5.0})
 
 
+def test_physically_insane_spec_rejected_not_crashed():
+    """Regression: out-of-range values (negative mass, negative/zero rotor radius,
+    zero rotors) must reject at the door with a clear message. Before the fix, a
+    negative mass reached momentum theory, produced a complex number, and crashed
+    with a TypeError; a negative rotor radius reached CCBlade and spewed NaNs."""
+    for bad in ({"mass_kg": -5.0}, {"rotor_radius_m": -1.0},
+                {"rotor_radius_m": 0.0}, {"n_rotors": 0}, {"mass_kg": 500.0}):
+        with pytest.raises(ValueError) as e:
+            srv.core_score_design("parcel", overrides=bad)
+        assert "physically sane" in str(e.value)
+    # and a sane spec still scores fine (the guard does not over-reject)
+    assert srv.core_score_design("parcel", overrides={"payload_mass_kg": 2.0})["fitness"] > 0
+
+
+def test_intake_detects_mapping_and_sar_missions():
+    """Regression: intake missed 'map ...' and 'find missing ...'. The mission a
+    brief implies must reach target_hints so the optimizer uses the right weights."""
+    cases = {
+        "map 50 hectares of farmland at fine resolution": "mapping",
+        "photogrammetry survey of a quarry": "mapping",
+        "find missing hikers over rough terrain": "search and rescue",
+        "deliver a 2 kg parcel to a doorstep": "delivery",
+    }
+    for brief, kind in cases.items():
+        intake = srv.core_propose_spec(brief)
+        assert intake["target_hints"].get("mission_kind") == kind, brief
+
+
 def test_non_numeric_override_rejected_cleanly():
     """A numeric field given a non-numeric value is rejected at intake with a
     clear message, not passed through to crash a later engine."""

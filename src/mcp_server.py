@@ -52,7 +52,8 @@ _PRESET_ALIASES = {
 
 
 def _build_spec(preset: Optional[str] = None,
-                overrides: Optional[Dict[str, Any]] = None):
+                overrides: Optional[Dict[str, Any]] = None,
+                validate: bool = True):
     """
     Build a VehicleSpec from an optional preset plus a dict of field overrides.
 
@@ -92,6 +93,20 @@ def _build_spec(preset: Optional[str] = None,
         for k, v in overrides.items():
             coerced[k] = _coerce_override(k, v, getattr(spec, k))
         spec = dataclasses.replace(spec, **coerced)
+
+    # Physical sanity guard: reject a spec whose values are outside the ranges a
+    # small civilian drone can occupy (negative mass, a payload heavier than the
+    # all-up mass, a unit-error-sized number) with a clear message, here at the
+    # door, rather than letting it reach an engine and surface as a complex number
+    # or a crash. This is the same units guard the orchestrator trusts. Intake
+    # passes validate=False to defer it until after it has made the spec
+    # consistent (e.g. lifted the all-up mass to carry a stated payload), then
+    # validates explicitly; every other caller validates here at the door.
+    if validate:
+        import units
+        problems = units.check_spec(spec)
+        if problems:
+            raise ValueError("spec is not physically sane: " + "; ".join(problems))
 
     return spec
 
@@ -148,8 +163,10 @@ def _num_before_unit(brief: str, units: str) -> Optional[float]:
 # defaults and notes, never a performance estimate.
 _MISSION_WORDS = {
     "inspection": "inspection", "inspect": "inspection",
-    "mapping": "mapping", "survey": "mapping", "surveying": "mapping",
+    "mapping": "mapping", "map": "mapping", "survey": "mapping",
+    "surveying": "mapping", "photogrammetr": "mapping", "orthomosaic": "mapping",
     "search": "search and rescue", "rescue": "search and rescue", "sar": "search and rescue",
+    "missing": "search and rescue", "survivor": "search and rescue",
     "delivery": "delivery", "deliver": "delivery", "parcel": "delivery",
     "medical": "delivery", "courier": "delivery",
     "spray": "agriculture", "spraying": "agriculture", "seed": "agriculture",
@@ -250,8 +267,10 @@ def core_propose_spec(brief: str,
         merged.update(overrides)
         stated = sorted(set(stated) | set(overrides))
 
-    # build + validate the spec (this rejects unknown fields with the valid list)
-    spec = _build_spec(preset, merged)
+    # build the spec without the sanity guard yet: a stated payload may exceed the
+    # default all-up mass transiently, which the consistency step just below fixes
+    # before we validate. (Unknown-field rejection still happens in _build_spec.)
+    spec = _build_spec(preset, merged, validate=False)
     spec_dict = spec.to_dict()
     if brief:
         note_blob = "intake brief: " + brief.strip()
@@ -277,6 +296,14 @@ def core_propose_spec(brief: str,
                 "payload is a realistic share (<=50%) of all-up mass; mass_kg is "
                 "all-up and includes payload. Confirm the empty airframe mass.")
             spec_dict["mass_kg"] = min_all_up
+
+    # now that the spec is consistent, apply the same sanity guard every other
+    # path uses: a brief that implies a physically impossible vehicle (e.g. a
+    # payload past the modelled mass range) is rejected here with a clear message.
+    import units
+    problems = units.check_spec(spec_dict)
+    if problems:
+        raise ValueError("spec is not physically sane: " + "; ".join(problems))
 
     if image_refs:
         notes.append(f"{len(image_refs)} image(s) supplied; vision is intake-only "
