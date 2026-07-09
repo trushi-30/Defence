@@ -370,3 +370,234 @@ def test_optimize_does_not_regress():
     history = out["fitness_history"]
     assert history[-1] >= history[0]
     assert out["fidelity_floor"] == 0.5
+
+
+# --- shared notes (the cross-chat sync feature) ------------------------------
+# These run in local-only mode (no DTI_BRAIN_URL set), which is the mode
+# these tests can rely on without a live network peer. The remote path is
+# exercised in test_rest_api.py against the /notes endpoints directly, and
+# manually against a live uvicorn instance; see notes.py's own smoke test.
+def test_sync_status_reports_local_only_when_unconfigured(monkeypatch):
+    monkeypatch.delenv("DTI_BRAIN_URL", raising=False)
+    out = srv.core_sync_status()
+    assert out["mode"] == "local-only"
+    assert out["url"] is None
+
+
+def test_post_note_then_get_note_round_trips_locally(monkeypatch, tmp_path):
+    monkeypatch.delenv("DTI_BRAIN_URL", raising=False)
+    import notes
+    db = tmp_path / "notes.db"
+    monkeypatch.setattr(notes, "NOTES_DB_PATH", str(db))
+
+    posted = srv.core_post_note("test note", tag="test", author="pytest")
+    assert posted["mode"] == "local-only"
+    assert posted["ok"] is True
+
+    fetched = srv.core_get_notes(tag="test")
+    assert fetched["mode"] == "local-only"
+    texts = [n["text"] for n in fetched["notes"]]
+    assert "test note" in texts
+
+
+def test_post_note_raises_when_remote_configured_but_unreachable(monkeypatch):
+    # a note that cannot reach the shared brain must fail loudly, never
+    # silently land only-local while claiming to be shared.
+    monkeypatch.setenv("DTI_BRAIN_URL", "http://127.0.0.1:1")
+    with pytest.raises(RuntimeError):
+        srv.core_post_note("should not silently succeed", tag="test")
+
+
+# --- Slack as the shared brain -----------------------------------------------
+class _FakeResponse:
+    def __init__(self, json_body, status_code=200):
+        self._json = json_body
+        self.status_code = status_code
+
+    def json(self):
+        return self._json
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"http {self.status_code}")
+
+
+class _FakeHttpx:
+    """Stands in for the httpx module so Slack tests never hit the network."""
+
+    def __init__(self):
+        self.posted = []
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.posted.append((url, json))
+        if "chat.postMessage" in url:
+            return _FakeResponse({"ok": True, "ts": "1700000000.000100",
+                                  "channel": json["channel"]})
+        raise AssertionError(f"unexpected POST {url}")
+
+    def get(self, url, headers=None, params=None, timeout=None):
+        if "auth.test" in url:
+            return _FakeResponse({"ok": True, "user": "dti-bot"})
+        if "conversations.history" in url:
+            channel = (params or {}).get("channel")
+            if channel == "CRESEARCH":
+                return _FakeResponse({"ok": True, "messages": [
+                    {"ts": "1700000010.000100",
+                     "text": "*[research]* _Trushi_: CCBlade hover fidelity checks out at 0.8"},
+                    {"ts": "1700000011.000200",
+                     "text": "random side chatter in the research channel"},
+                    {"ts": "1700000012.000300",
+                     "text": "*[research-writeup]* _Riley_: full sensitivity analysis, "
+                             "mass and rotor radius dominate variance, see attached sweep"},
+                ]})
+            # default/main channel
+            return _FakeResponse({"ok": True, "messages": [
+                {"ts": "1700000000.000100",
+                 "text": "*[contacts]* _Trushi_: Jamie at Acme, met at conference"},
+                {"ts": "1700000001.000200",
+                 "text": "hey has anyone seen the rotor test results"},  # ordinary chatter
+                {"ts": "1700000002.000300",
+                 "text": "*[decisions]* _Riley_: shipping the parcel preset for the demo"},
+            ]})
+        raise AssertionError(f"unexpected GET {url}")
+
+
+def test_mode_priority_prefers_slack_over_remote(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    monkeypatch.setenv("DTI_BRAIN_URL", "http://127.0.0.1:9")
+    import notes
+    assert notes._active_mode() == "slack"
+
+
+def test_mode_priority_falls_back_to_remote_without_slack(monkeypatch):
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_CHANNEL_ID", raising=False)
+    monkeypatch.setenv("DTI_BRAIN_URL", "http://127.0.0.1:9")
+    import notes
+    assert notes._active_mode() == "remote"
+
+
+def test_slack_post_note_formats_and_sends(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    import notes
+    fake = _FakeHttpx()
+    monkeypatch.setattr(notes, "httpx", fake)
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    out = srv.core_post_note("Jamie at Acme", tag="contacts", author="Trushi")
+    assert out["mode"] == "slack"
+    sent_text = fake.posted[0][1]["text"]
+    assert sent_text == "*[contacts]* _Trushi_: Jamie at Acme"
+
+
+def test_slack_get_notes_parses_notes_and_skips_ordinary_chatter(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    import notes
+    monkeypatch.setattr(notes, "httpx", _FakeHttpx())
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    out = srv.core_get_notes()
+    assert out["mode"] == "slack"
+    texts = [n["text"] for n in out["notes"]]
+    assert "Jamie at Acme, met at conference" in texts
+    assert "shipping the parcel preset for the demo" in texts
+    assert not any("rotor test results" in t for t in texts)
+
+
+def test_slack_get_notes_filters_by_tag(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    import notes
+    monkeypatch.setattr(notes, "httpx", _FakeHttpx())
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    out = srv.core_get_notes(tag="decisions")
+    tags = {n["tag"] for n in out["notes"]}
+    assert tags == {"decisions"}
+
+
+def test_sync_status_reports_slack_connection(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    import notes
+    monkeypatch.setattr(notes, "httpx", _FakeHttpx())
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    out = srv.core_sync_status()
+    assert out["mode"] == "slack"
+    assert out["reachable"] is True
+
+
+# --- research channel routing -------------------------------------------------
+def test_research_tag_posts_to_research_channel(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    monkeypatch.setenv("SLACK_RESEARCH_CHANNEL_ID", "CRESEARCH")
+    import notes
+    fake = _FakeHttpx()
+    monkeypatch.setattr(notes, "httpx", fake)
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    srv.core_post_note("rotor BEMT checks out", tag="research", author="Trushi")
+    posted_channel = fake.posted[0][1]["channel"]
+    assert posted_channel == "CRESEARCH"
+
+
+def test_research_writeup_tag_also_posts_to_research_channel(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    monkeypatch.setenv("SLACK_RESEARCH_CHANNEL_ID", "CRESEARCH")
+    import notes
+    fake = _FakeHttpx()
+    monkeypatch.setattr(notes, "httpx", fake)
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    srv.core_post_note("full sensitivity sweep results...", tag="research-writeup",
+                       author="Riley")
+    assert fake.posted[0][1]["channel"] == "CRESEARCH"
+
+
+def test_research_tag_falls_back_to_main_channel_when_unconfigured(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    monkeypatch.delenv("SLACK_RESEARCH_CHANNEL_ID", raising=False)
+    import notes
+    fake = _FakeHttpx()
+    monkeypatch.setattr(notes, "httpx", fake)
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    srv.core_post_note("no dedicated channel yet", tag="research", author="Trushi")
+    assert fake.posted[0][1]["channel"] == "C123"
+
+
+def test_get_research_merges_both_research_tags_from_research_channel(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    monkeypatch.setenv("SLACK_RESEARCH_CHANNEL_ID", "CRESEARCH")
+    import notes
+    monkeypatch.setattr(notes, "httpx", _FakeHttpx())
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    out = srv.core_get_research()
+    assert out["mode"] == "slack"
+    assert out["channel"] == "CRESEARCH"
+    tags = {n["tag"] for n in out["notes"]}
+    assert tags == {"research", "research-writeup"}
+    texts = [n["text"] for n in out["notes"]]
+    assert not any("side chatter" in t for t in texts)
+
+
+def test_sync_status_notes_missing_research_channel(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-fake")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    monkeypatch.delenv("SLACK_RESEARCH_CHANNEL_ID", raising=False)
+    import notes
+    monkeypatch.setattr(notes, "httpx", _FakeHttpx())
+    monkeypatch.setattr(notes, "HAS_HTTPX", True)
+
+    out = srv.core_sync_status()
+    assert out["research_channel"] is None
+    assert "fall back to the main channel" in out["note"]

@@ -980,6 +980,42 @@ def core_run_design(brief: str,
     }
 
 
+# --- shared notes: the cross-chat context layer -------------------------------
+# This is the sync feature: a small notes board that every teammate's MCP
+# server reads from and writes to, so a fact one person's chat learns shows up
+# for everyone else's. See notes.py for the honesty discipline (it never claims
+# a note reached the team when it only landed locally). Imported lazily so a
+# server with no notes.db yet still starts fine.
+def core_post_note(text: str, tag: str = "general", author: str = "unknown") -> dict:
+    """Post one note to the shared board. Raises if a remote brain is configured
+    but unreachable, rather than silently writing only-local and calling it shared."""
+    import notes
+    return notes.post_note(text, tag, author)
+
+
+def core_get_notes(tag: Optional[str] = None, since: Optional[float] = None) -> dict:
+    """Read the shared board, optionally filtered by tag or a since timestamp."""
+    import notes
+    return notes.get_notes(tag, since)
+
+
+def core_get_research(since: Optional[float] = None) -> dict:
+    """Read everything in the research channel/board (both quick research
+    notes and longer writeups), regardless of which of the two tags posted it."""
+    import notes
+    return notes.get_research(since)
+
+
+def core_sync_status() -> dict:
+    """
+    Report whether this server is actually connected to a shared brain right
+    now (DTI_BRAIN_URL set and reachable), or only writing notes locally. Call
+    this before assuming a note reached the rest of the team.
+    """
+    import notes
+    return notes.sync_status()
+
+
 # --- MCP transport layer (thin) ----------------------------------------------
 def build_server():
     """
@@ -1138,6 +1174,61 @@ def build_server():
         required. It will tell you no.
         """
         return core_package(preset, overrides, run_id, threshold)
+
+    @server.tool()
+    def post_note(text: str, tag: str = "general", author: str = "unknown") -> dict:
+        """
+        Post one note to the shared team board (a decision, a contact, a status
+        update, a run worth flagging). If SLACK_BOT_TOKEN and SLACK_CHANNEL_ID are
+        set, this posts straight to that Slack channel and every teammate's
+        get_notes sees it immediately (and so does a human just scrolling Slack).
+        Else if DTI_BRAIN_URL is set and reachable, it goes to the hosted REST
+        brain instead. If neither is set, this only writes to this machine's
+        local notes.db, and the result says so plainly. Check sync_status if you
+        need to know which mode you're in before relying on it.
+
+        Two tags route to a separate research channel automatically instead of
+        the main one: "research" for a quick finding, "research-writeup" for a
+        longer analysis. Use one of those any time you and the person do actual
+        research or analysis together, in the same turn it happens, without
+        waiting to be asked; see get_research to read that channel back.
+        """
+        return core_post_note(text, tag, author)
+
+    @server.tool()
+    def get_notes(tag: Optional[str] = None, since: Optional[float] = None) -> dict:
+        """
+        Read the shared team board (Slack, the hosted REST brain, or local,
+        whichever is configured), optionally filtered by tag (e.g. "contacts",
+        "decisions", "projects", "research", "research-writeup") or by a since
+        timestamp (unix seconds) to catch only what's new since you last
+        checked. In Slack mode this reads the real channel history and quietly
+        skips ordinary messages that are not in note format. For "research" or
+        "research-writeup" this automatically reads the dedicated research
+        channel if one is configured.
+        """
+        return core_get_notes(tag, since)
+
+    @server.tool()
+    def get_research(since: Optional[float] = None) -> dict:
+        """
+        Read everything in the research channel/board, both quick research
+        notes and longer writeups, in one call, regardless of which of the two
+        tags posted each one. Use this instead of get_notes when you just want
+        "everything the team has found so far," rather than filtering by
+        exactly one tag.
+        """
+        return core_get_research(since)
+
+    @server.tool()
+    def sync_status() -> dict:
+        """
+        Report which shared-brain mode is active right now (slack, remote, or
+        local-only) and whether it is actually reachable. Always check this once
+        at the start of a session before trusting that post_note reaches the
+        rest of the team.
+        """
+        return core_sync_status()
 
     return server
 
