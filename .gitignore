@@ -25,6 +25,17 @@ external/
 embed/
 drone_dti_resources/
 
+# Generated package outputs from the `package` tool. Regenerated per design run,
+# and the interesting bits (BOM, DXF, preflight, validation matrix) belong in a
+# run store, not in the source tree.
+drone_dti_package_demo/
+drone_dti_showcase_demo/
+drone_dti_ultra_artifact/
+
+# Distribution bundles and scratch dumps.
+*.zip
+files/
+
 # Editor / OS
 .vscode/
 .idea/
